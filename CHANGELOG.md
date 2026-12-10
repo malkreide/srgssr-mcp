@@ -5,6 +5,21 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
 
 ## [Unreleased]
 
+### Geaendert — Fehler kommen als `isError`
+
+- Ein Werkzeug, das ein `ToolErrorResponse` zurueckgibt, meldet das jetzt
+  auch am Protokoll-Flag: `CallToolResult.isError` ist `true`. Bisher stand
+  `is_error: true` nur im Inhalt, und ein Client, der das Flag liest — eine
+  Shell-Pipeline ueber mcpfs, eine Wiederholungsschleife —, nahm die Meldung
+  als Antwort. Umschlag, Herkunftsangaben und Text bleiben unveraendert.
+  Umgesetzt zentral in `_app.py` (`_SrgssrServer.call_tool`), nicht an den
+  rund vierzig Rueckgabestellen.
+- Ein Teilfehlschlag in `srgssr_daily_briefing` bleibt ein Ergebnis.
+- `test_jedes_werkzeug_laeuft_mit_echtem_context_durch` war fuer die drei
+  Koordinaten-Wetterwerkzeuge blind: deren leerer Rumpf endete in «kein
+  Standort», und das kam bisher nicht als `isError` an. Sie laufen dort jetzt
+  mit `geolocation_id` bis zum Ende durch.
+
 ### Geändert
 
 - **Ein Gateway-503 heisst jetzt «nicht erreichbar», nicht «Schema-Drift».**

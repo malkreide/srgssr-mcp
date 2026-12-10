@@ -11,6 +11,7 @@ from enum import StrEnum
 
 from mcp.server.caching import CacheableMethod, CacheHint
 from mcp.server.mcpserver import MCPServer
+from mcp.types import CallToolResult
 from mcp.types.version import SUPPORTED_PROTOCOL_VERSIONS
 
 from srgssr_mcp import __version__
@@ -105,6 +106,7 @@ CACHE_HINTS: dict[CacheableMethod, CacheHint] = {
     "server/discover": CacheHint(ttl_ms=LIST_CACHE_TTL_MS, scope="public"),
 }
 
+
 # Spec 2026-07-28, `Implementation`: `name` UND `version` sind Pflichtfelder,
 # `title`, `websiteUrl` und `description` sind optional. Ohne `version=` setzt
 # das SDK den Leerstring — formal ein String, inhaltlich keine Version.
@@ -119,7 +121,44 @@ CACHE_HINTS: dict[CacheableMethod, CacheHint] = {
 #
 # Die Nummer kommt aus den Paket-Metadaten und steht nirgends in `src/` als
 # Literal; `scripts/check_version_sync.py` erzwingt genau das.
-mcp = MCPServer(
+class _SrgssrServer(MCPServer):
+    """``MCPServer``, das ``ToolErrorResponse`` auch am Protokoll-Flag meldet.
+
+    Die Werkzeuge geben bei einem Fehlschlag ein typisiertes
+    :class:`~srgssr_mcp._models.ToolErrorResponse` zurueck (SDK-002 Option A),
+    mit ``is_error: true`` **im Inhalt**. Das SDK sah darin ein gewoehnliches
+    Ergebnis und setzte ``CallToolResult.isError`` auf ``false``. Ein Client,
+    der nur das Flag liest — eine Shell-Pipeline ueber mcpfs, eine
+    Wiederholungsschleife —, hielt die Fehlermeldung fuer eine Antwort.
+
+    Gehoben wird nur das ``is_error`` der obersten Ebene. Ein Teilfehlschlag
+    innerhalb eines Aggregats (``SnapshotResponse.weather`` als
+    ``ToolErrorResponse``) bleibt ein Ergebnis: der Rest der Antwort traegt.
+    Die Umschlag-Felder bleiben in ``structuredContent`` und im Text erhalten.
+    """
+
+    async def call_tool(self, name, arguments, context=None):  # type: ignore[override]
+        result = await super().call_tool(name, arguments, context)
+        if isinstance(result, CallToolResult) and not result.is_error and _is_error_envelope(result):
+            return result.model_copy(update={"is_error": True})
+        return result
+
+
+def _is_error_envelope(result: CallToolResult) -> bool:
+    """``True``, wenn das Ergebnis selbst ein ``ToolErrorResponse`` ist.
+
+    Ein Union-Rueckgabetyp (``XResponse | ToolErrorResponse``) ist kein
+    einzelnes Objektschema; das SDK verpackt ihn deshalb als
+    ``{"result": {...}}``. Beide Formen werden gelesen, sonst griffe die
+    Pruefung genau bei den Werkzeugen nicht, um die es geht.
+    """
+    payload = result.structured_content
+    if isinstance(payload, dict) and set(payload) == {"result"}:
+        payload = payload["result"]
+    return isinstance(payload, dict) and payload.get("is_error") is True
+
+
+mcp = _SrgssrServer(
     "srgssr_mcp",
     version=__version__,
     title="SRG SSR – Schweizer Medien, Wetter und Politik",
