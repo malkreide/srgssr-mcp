@@ -62,12 +62,17 @@ SERVER_INFO_META_KEY = "io.modelcontextprotocol/serverInfo"
 # Minimale gueltige Argumente je Tool. Ausgeschrieben statt generiert: eine
 # Generierung aus dem inputSchema wuerde dieselbe Annahme zweimal fahren und
 # koennte sie nicht widerlegen.
+# Die drei Wetter-Werkzeuge tragen eine `geolocation_id`. Mit Koordinaten allein
+# endet der leere Rumpf in «kein Standort» — ein `ToolErrorResponse`, das bis
+# zum isError-Umbau als gewoehnliches Ergebnis durchging. Die Zusicherung
+# `not isError` unten war fuer diese drei also blind: sie meldete «laeuft
+# durch», waehrend der Rumpf nach dem Standort-Lookup abbrach.
 TOOL_ARGUMENTE: dict[str, dict[str, Any]] = {
     "srgssr_epg_get_programs": {"business_unit": "srf", "channel_id": "srf-1", "date": "2026-04-30"},
     "srgssr_weather_search_location": {"query": "Zürich"},
-    "srgssr_weather_current": {"latitude": 47.37, "longitude": 8.54},
-    "srgssr_weather_forecast_24h": {"latitude": 47.37, "longitude": 8.54},
-    "srgssr_weather_forecast_7day": {"latitude": 47.37, "longitude": 8.54},
+    "srgssr_weather_current": {"latitude": 47.37, "longitude": 8.54, "geolocation_id": "100001"},
+    "srgssr_weather_forecast_24h": {"latitude": 47.37, "longitude": 8.54, "geolocation_id": "100001"},
+    "srgssr_weather_forecast_7day": {"latitude": 47.37, "longitude": 8.54, "geolocation_id": "100001"},
     "srgssr_daily_briefing": {
         "business_unit": "srf",
         "channel_id": "srf-1",
