@@ -367,6 +367,8 @@ async def _request_with_retry(
         deadline = time.monotonic() + RETRY_TOTAL_BUDGET
     client = await _get_http_client()
     last_exc: Exception | None = None
+    started = time.monotonic()
+    sent = 0
 
     for attempt in range(RETRY_ATTEMPTS):
         if attempt > 0:
@@ -386,6 +388,7 @@ async def _request_with_retry(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        sent += 1
         try:
             # httpx applies its timeout per operation (connect/read/write/pool)
             # and the read timeout restarts with every chunk — that bounds each
@@ -414,6 +417,21 @@ async def _request_with_retry(
         except httpx.RequestError as e:
             last_exc = e
 
+    # Giving up names the request, how many times it went out and how long it
+    # took. From 14.12.2026 on, every video call hung for the whole budget,
+    # and the log held the token request and then `tool_failed` with an empty
+    # error: httpx records a request only once a response arrives, and
+    # str(TimeoutError()) is "". Which URL had hung, and for how long, was in
+    # no line at all — the two facts a report to SRG SSR needs first.
+    logger.warning(
+        "http_gave_up",
+        method=method,
+        url=url,
+        params=params,
+        attempts=sent,
+        elapsed_sec=round(time.monotonic() - started, 2),
+        exc_type=type(last_exc).__name__ if last_exc else None,
+    )
     if last_exc is None:  # budget gone before a single request went out
         raise httpx.ConnectTimeout(f"No attempt possible: {RETRY_TOTAL_BUDGET:g}s budget already spent")
     raise last_exc

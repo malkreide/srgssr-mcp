@@ -5,6 +5,23 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
 
 ## [Unreleased]
 
+### Geändert
+
+- **Ein Timeout heisst im Live-Lauf jetzt «keine Antwort», nicht «ohne
+  HTTP-Status».** Vom 14.12.2026 an hingen die Abfragen an `videometadata/v2`
+  und `audiometadata/v2` das ganze Zeitbudget von 25 s lang, waehrend Wetter,
+  EPG und Polis mit demselben Schluessel normal antworteten. Der naechtliche
+  Lauf schrieb dafuer «ohne HTTP-Status» ins Issue — die Lesart einer
+  gefallenen Zusicherung, die der Issue-Text zur Schema-Drift-Suche schickt.
+  - `scripts/classify_live_run.py` erkennt die Timeout-Meldung des Werkzeugs
+    und schreibt «keine Antwort im Zeitbudget (Timeout), ueber das Schema
+    sagt dieser Lauf nichts»; neben einem 502/503/504 steht beides.
+  - `_request_with_retry` loggt beim Aufgeben `http_gave_up` mit URL,
+    Parametern, Zahl der Versuche, Dauer und Fehlertyp. Bisher stand bei
+    einem Timeout weder die URL noch die Dauer in irgendeiner Zeile: httpx
+    protokolliert eine Anfrage erst mit der Antwort, und `str(TimeoutError())`
+    ist leer.
+
 ## [2.2.0] - 2026-12-11
 
 Minor statt Patch, weil Clients bei Fehlern jetzt `isError: true` sehen

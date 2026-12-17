@@ -69,6 +69,14 @@ def tool_message(status: int, body: str = "nope") -> str:
     return f"AssertionError: HTTPStatusError: {_handle_error(err)}"
 
 
+def timeout_message(exc: Exception | None = None) -> str:
+    """Was das Werkzeug meldet, wenn das Zeitbudget ablief — nicht abgeschrieben."""
+    from srgssr_mcp._http import _handle_error
+
+    exc = exc if exc is not None else TimeoutError()
+    return f"AssertionError: {type(exc).__name__}: {_handle_error(exc)}"
+
+
 def cli(*extra: str) -> tuple[str, str]:
     """Ruft `main` mit gesetztem $GITHUB_OUTPUT und liest zurueck, was ankam."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -209,6 +217,44 @@ class FailureDetailTest(unittest.TestCase):
 
         self.assertEqual(clr.UNREACHABLE, UPSTREAM_UNAVAILABLE_STATUSES)
 
+    AV = (
+        "test_live_video_get_shows",
+        "test_live_video_get_livestreams",
+        "test_live_video_get_episodes",
+        "test_live_audio_get_episodes",
+    )
+
+    def test_haengende_abfragen_heissen_timeout_nicht_drift(self):
+        """Der Lauf vom 16.12.2026: vier A/V-Tests, jeder nach dem ganzen Zeitbudget."""
+        state, reason = self._state(cases(*((name, timeout_message()) for name in self.AV)))
+        self.assertEqual(state, clr.FINDING, "ein Ausfall gehoert weiter ins Issue")
+        self.assertIn("keine Antwort im Zeitbudget (Timeout)", reason)
+        self.assertIn("ueber das Schema sagt dieser Lauf nichts", reason)
+        self.assertNotIn("ohne HTTP-Status", reason)
+        for name in self.AV:
+            self.assertIn(name, reason)
+
+    def test_ein_httpx_timeout_ebenso(self):
+        """Ein einzelner Lesevorgang, der abbricht, meldet dieselbe Meldung."""
+        import httpx
+
+        _, reason = self._state(cases(("test_x", timeout_message(httpx.ReadTimeout("x")))))
+        self.assertIn("keine Antwort im Zeitbudget (Timeout)", reason)
+
+    def test_503_und_timeout_zusammen(self):
+        _, reason = self._state(cases(("test_a", tool_message(503)), ("test_b", timeout_message())))
+        self.assertIn("Quelle nicht erreichbar (HTTP 503) bzw. keine Antwort im Zeitbudget (Timeout)", reason)
+        self.assertIn("ueber das Schema sagt dieser Lauf nichts", reason)
+
+    def test_ein_timeout_neben_einer_zusicherung(self):
+        """Nicht alles ein Ausfall: jeder Fall wird einzeln benannt."""
+        _, reason = self._state(
+            cases(("test_a", timeout_message()), ("test_b", "AssertionError: expected a schedule for srf-1"))
+        )
+        self.assertIn("test_a (Timeout, keine Antwort im Zeitbudget)", reason)
+        self.assertIn("test_b (ohne HTTP-Status)", reason)
+        self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
+
     def test_ein_echter_bericht_ohne_v_traegt_den_status(self):
         """pytest selbst schreibt den Report, mit dem echten `_describe` aus test_live.
 
@@ -228,6 +274,10 @@ class FailureDetailTest(unittest.TestCase):
                 req = httpx.Request("GET", "https://api.srgssr.ch/polis-api/v2/cases")
                 resp = httpx.Response(503, text="{}", request=req)
                 result = _build_error_response(httpx.HTTPStatusError("x", request=req, response=resp))
+                assert not _is_error(result), _describe(result)
+
+            def test_live_video_get_shows():
+                result = _build_error_response(TimeoutError())
                 assert not _is_error(result), _describe(result)
             """
         )
@@ -256,7 +306,7 @@ class FailureDetailTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, f"die Probe sollte genau fallen:\n{proc.stdout}\n{proc.stderr}")
             state, reason = clr.classify(report)
         self.assertEqual(state, clr.FINDING)
-        self.assertIn("Quelle nicht erreichbar (HTTP 503)", reason)
+        self.assertIn("Quelle nicht erreichbar (HTTP 503) bzw. keine Antwort im Zeitbudget (Timeout)", reason)
 
 
 class MissingReportTest(unittest.TestCase):
