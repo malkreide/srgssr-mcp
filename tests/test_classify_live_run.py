@@ -77,6 +77,13 @@ def timeout_message(exc: Exception | None = None) -> str:
     return f"AssertionError: {type(exc).__name__}: {_handle_error(exc)}"
 
 
+def non_json_message(status: int = 200) -> str:
+    """Was das Werkzeug meldet, wenn die Antwort kein JSON war — nicht abgeschrieben."""
+    from srgssr_mcp._http import NonJsonResponseError, _handle_error
+
+    return f"AssertionError: NonJsonResponseError: {_handle_error(NonJsonResponseError(status))}"
+
+
 def cli(*extra: str) -> tuple[str, str]:
     """Ruft `main` mit gesetztem $GITHUB_OUTPUT und liest zurueck, was ankam."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -254,6 +261,25 @@ class FailureDetailTest(unittest.TestCase):
         self.assertIn("test_a (Timeout, keine Antwort im Zeitbudget)", reason)
         self.assertIn("test_b (ohne HTTP-Status)", reason)
         self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
+
+    def test_eine_antwort_ohne_json_wird_benannt(self):
+        """Der Lauf vom 29.11.2026: drei Polis-Tests, HTTP 200 ohne JSON."""
+        state, reason = self._state(cases(*((name, non_json_message()) for name in self.POLIS)))
+        self.assertEqual(state, clr.FINDING)
+        for name in self.POLIS:
+            self.assertIn(f"{name} (HTTP 200, Antwort kein JSON)", reason)
+        self.assertNotIn("ohne HTTP-Status", reason)
+
+    def test_eine_antwort_ohne_json_ist_kein_ausfall(self):
+        """Kein JSON kann auch eine geaenderte Schnittstelle sein — keine Entwarnung zum Schema."""
+        _, reason = self._state(cases(("test_a", non_json_message()), ("test_b", tool_message(503))))
+        self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
+        self.assertIn("test_a (HTTP 200, Antwort kein JSON)", reason)
+        self.assertIn("test_b (HTTP 503, Quelle nicht erreichbar)", reason)
+
+    def test_der_status_der_antwort_ohne_json_wird_gelesen(self):
+        _, reason = self._state(cases(("test_a", non_json_message(204))))
+        self.assertIn("test_a (HTTP 204, Antwort kein JSON)", reason)
 
     def test_ein_echter_bericht_ohne_v_traegt_den_status(self):
         """pytest selbst schreibt den Report, mit dem echten `_describe` aus test_live.

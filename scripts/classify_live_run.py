@@ -114,9 +114,23 @@ UNREACHABLE = frozenset({502, 503, 504})
 TIMEOUT = "Timeout"
 _TIMEOUT = re.compile(r"\bTimeout überschritten\b")
 
+# Die Quelle hat geantwortet, aber nicht mit JSON. Am 29.11.2026 kam
+# `polis-api/v2/cases` mit HTTP 200 und einem Rumpf, der kein JSON war; im
+# Issue stand «ohne HTTP-Status». Bewusst nicht in der Sammelzeile «ueber das
+# Schema sagt dieser Lauf nichts»: Eine Antwort, die kein JSON ist, kann auch
+# eine geaenderte Schnittstelle sein — den Rumpf zeigt das Log
+# (`upstream_non_json`).
+NON_JSON = "kein JSON"
+_NON_JSON = re.compile(r"\bHTTP (\d{3}) geantwortet, aber nicht mit lesbaren Daten \(kein JSON\)")
 
-def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, int | str | None]]:
-    """(Testname, HTTP-Status, `TIMEOUT` oder None) je gefallenem Testfall.
+
+Kind = int | str | tuple[str, int] | None
+
+
+def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, Kind]]:
+    """(Testname, Art) je gefallenem Testfall.
+
+    Die Art ist ein HTTP-Status, `TIMEOUT`, `(NON_JSON, Status)` oder None.
 
     Gelesen wird nur das `message`-Attribut, nicht der Traceback: Dort steht
     auch der Quelltext des Tests, und ein Kommentar mit «Fehler 404» darin
@@ -129,8 +143,11 @@ def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, int | str | None]
                 if child.tag in ("failure", "error"):
                     message = child.get("message") or ""
                     match = _STATUS.search(message)
+                    non_json = _NON_JSON.search(message)
                     if match:
-                        kind: int | str | None = int(match.group(1))
+                        kind: Kind = int(match.group(1))
+                    elif non_json:
+                        kind = (NON_JSON, int(non_json.group(1)))
                     elif _TIMEOUT.search(message):
                         kind = TIMEOUT
                     else:
@@ -140,7 +157,7 @@ def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, int | str | None]
     return cases
 
 
-def _describe_failures(cases: list[tuple[str, int | str | None]]) -> str:
+def _describe_failures(cases: list[tuple[str, Kind]]) -> str:
     """Was gefallen ist, in einer Zeile — mit der Frage, ob die Quelle antwortete."""
     kinds = {kind for _, kind in cases}
     if kinds <= UNREACHABLE | {TIMEOUT}:
@@ -153,9 +170,11 @@ def _describe_failures(cases: list[tuple[str, int | str | None]]) -> str:
         names = ", ".join(name for name, _ in cases)
         return f" — {' bzw. '.join(parts)}, ueber das Schema sagt dieser Lauf nichts: {names}"
 
-    def label(kind: int | str | None) -> str:
+    def label(kind: Kind) -> str:
         if kind is None:
             return "ohne HTTP-Status"
+        if isinstance(kind, tuple):
+            return f"HTTP {kind[1]}, Antwort {kind[0]}"
         if kind == TIMEOUT:
             return "Timeout, keine Antwort im Zeitbudget"
         if kind in UNREACHABLE:

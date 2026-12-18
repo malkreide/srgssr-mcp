@@ -5,6 +5,29 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
 
 ## [Unreleased]
 
+### Behoben
+
+- **Eine Antwort ohne JSON heisst nicht mehr «Konfigurationsfehler».** Am
+  29.11.2026 antwortete `polis-api/v2/cases` mit HTTP 200 und einem Rumpf, der
+  kein JSON war. `json.JSONDecodeError` ist ein `ValueError`, und so meldeten
+  alle drei Polis-Werkzeuge «Konfigurationsfehler: Expecting value: line 1
+  column 1 (char 0)» — eine falsche Ursache, in den Worten des Parsers.
+  - Neuer Fehlertyp `NonJsonResponseError` (bewusst kein `ValueError`) fuer
+    Werkzeug-Abfragen und den Token-Endpunkt. Die Meldung nennt den Status
+    («SRG SSR hat mit HTTP 200 geantwortet, aber nicht mit lesbaren Daten»),
+    nie den Parsertext.
+  - Der Anfang des Rumpfs geht ins Log (`upstream_non_json`, mit URL, Status
+    und Content-Type): Er unterscheidet eine Wartungsseite von einer leeren
+    Antwort, und am 29.11. stand er in keiner Zeile. Ausgenommen ist der
+    Token-Endpunkt — auch eine Antwort ohne JSON kann dort ein gueltiges
+    Token tragen, und das Log des Live-Laufs ist oeffentlich.
+  - `scripts/classify_live_run.py` schreibt dafuer «HTTP 200, Antwort kein
+    JSON» statt «ohne HTTP-Status» — bewusst ohne die Entwarnung «ueber das
+    Schema sagt dieser Lauf nichts», denn kein JSON kann auch eine geaenderte
+    Schnittstelle sein.
+  - Echte Konfigurationsfehler (fehlende Zugangsdaten, SSRF-Schutz,
+    Gateway-Umleitung) heissen weiterhin «Konfigurationsfehler».
+
 ### Geändert
 
 - **Ein Timeout heisst im Live-Lauf jetzt «keine Antwort», nicht «ohne

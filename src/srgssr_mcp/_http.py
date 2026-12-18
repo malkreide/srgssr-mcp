@@ -483,13 +483,52 @@ async def _get_access_token(deadline: float | None = None) -> str:
             },
             deadline=deadline,
         )
-        data = resp.json()
+        data = _json_or_raise(resp, TOKEN_URL, log_body=False)
 
         _token_cache["access_token"] = data["access_token"]
         expires_in = int(data.get("expires_in", 3600))
         _token_cache["expires_at"] = now + expires_in
         logger.info("oauth_token_acquired", expires_in=expires_in)
         return _token_cache["access_token"]
+
+
+class NonJsonResponseError(Exception):
+    """The source answered, but the body is not JSON.
+
+    Deliberately not a :class:`ValueError`. ``json.JSONDecodeError`` is one,
+    and so it used to land in the "Konfigurationsfehler" branch of
+    :func:`_handle_error`: on 29.11.2026 ``polis-api/v2/cases`` answered
+    ``HTTP 200`` with a body that was not JSON, and all three Polis tools told
+    the model "Konfigurationsfehler: Expecting value: line 1 column 1 (char 0)"
+    — the wrong cause, in the parser's words. The next night was green again.
+    """
+
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        super().__init__(f"HTTP {status_code}: response body is not JSON")
+
+
+def _json_or_raise(resp: httpx.Response, url: str, *, log_body: bool = True) -> dict:
+    """``resp.json()``, with a reply that is not JSON named as such.
+
+    The body excerpt goes to the log, not to the model: it is what tells a
+    maintenance page from an empty body, and on 29.11.2026 no line held it.
+
+    ``log_body=False`` for the token endpoint. Its answer is where a working
+    bearer token lives, and an answer that fails to parse as JSON may still
+    carry one (a form-encoded body, say). The live run's log is public.
+    """
+    try:
+        return resp.json()
+    except ValueError as e:  # JSONDecodeError, and UnicodeDecodeError on a binary body
+        logger.warning(
+            "upstream_non_json",
+            url=url,
+            status=resp.status_code,
+            content_type=resp.headers.get("content-type"),
+            body=resp.text[:200] if log_body else "<withheld: token endpoint>",
+        )
+        raise NonJsonResponseError(resp.status_code) from e
 
 
 def _raise_for_redirect(resp: httpx.Response) -> None:
@@ -541,7 +580,7 @@ async def _api_get(url: str, params: dict | None = None) -> dict:
         "User-Agent": USER_AGENT,
     }
     resp = await _request_with_retry("GET", url, params=params, headers=headers, deadline=deadline)
-    return resp.json()
+    return _json_or_raise(resp, url)
 
 
 async def _safe_api_get(url: str, params: dict | None = None, not_found_hint: str | None = None) -> dict | str:
@@ -563,6 +602,15 @@ UPSTREAM_UNAVAILABLE_STATUSES = frozenset({502, 503, 504})
 
 
 def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
+    # The status, never the parser text; the body is in the log under
+    # `upstream_non_json`. "HTTP 200" rather than "Fehler 200": a 200 is not
+    # an error code, and scripts/classify_live_run.py reads this wording.
+    if isinstance(e, NonJsonResponseError):
+        return (
+            f"Fehler: SRG SSR hat mit HTTP {e.status_code} geantwortet, aber nicht mit "
+            "lesbaren Daten (kein JSON). Mit anderen Parametern lässt sich das nicht "
+            "beheben. Später erneut versuchen."
+        )
     if isinstance(e, ValueError):
         return f"Konfigurationsfehler: {e}"
     if isinstance(e, httpx.HTTPStatusError):
