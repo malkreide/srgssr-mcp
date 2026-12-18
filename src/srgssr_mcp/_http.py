@@ -173,13 +173,23 @@ def _resolve_and_validate_addrinfo(hostname: str) -> str:
     Raises :class:`ValueError` if any resolved IP is in the SSRF blocklist;
     this preserves the defense against split-horizon DNS where an attacker
     might return a mix of public and private addresses.
+
+    Raises :class:`NameResolutionError` if the host does not resolve at all.
+    That is no violation of the policy but a network fault; the resolver's
+    own text (errno, message) goes to the log as ``dns_resolution_failed``
+    and stays out of the exception's message.
     """
     try:
         addr_infos = socket.getaddrinfo(hostname, None, type=socket.SOCK_STREAM)
     except socket.gaierror as e:
-        raise ValueError(f"SSRF blocked: cannot resolve host '{hostname}' ({e})") from e
+        logger.warning("dns_resolution_failed", host=hostname, errno=e.errno, detail=str(e))
+        raise NameResolutionError(hostname) from e
     if not addr_infos:
-        raise ValueError(f"SSRF blocked: no addresses returned for '{hostname}'")
+        # getaddrinfo signals "no addresses" with a gaierror; an empty list is
+        # defensive. Either way nothing can be connected to, so it is the same
+        # fault — not an SSRF finding.
+        logger.warning("dns_resolution_failed", host=hostname, errno=None, detail="no addresses returned")
+        raise NameResolutionError(hostname)
 
     first_ip: str | None = None
     for info in addr_infos:
@@ -268,10 +278,23 @@ def _validate_url_safe(url: str) -> None:
     connect would each call ``getaddrinfo`` and could see different IPs under
     DNS rebinding.
 
-    Raises :class:`ValueError` on any violation. The caller (``_api_get`` /
-    ``_get_access_token``) propagates the exception, which is mapped to a
-    localized "Konfigurationsfehler" by :func:`_handle_error` so internal
-    network details are not leaked to the MCP client.
+    Two outcomes besides success, and they are kept apart on purpose:
+
+    - :class:`ValueError` on a violation of one of the three controls.
+      :func:`_handle_error` maps it to "Konfigurationsfehler: …" and passes
+      the guard's own text through. For the IP blocklist that text names the
+      resolved address and the range it fell into.
+    - :class:`NameResolutionError` when the host does not resolve at all.
+      Not a violation and not a configuration fault, but a network one: the
+      model gets a fixed message without the resolver's text, which goes to
+      the log as ``dns_resolution_failed``. Until 18.12.2026 this was a
+      ValueError too, and a DNS outage reached the model as
+      "Konfigurationsfehler: SSRF blocked: cannot resolve host
+      'api.srgssr.ch' ([Errno -2] Name or service not known)" — the wrong
+      cause, in the socket's words. This docstring claimed at the time that
+      no network details were leaked.
+
+    Neither is retried; see :func:`_request_with_retry` for why.
     """
     parsed = urlparse(url)
     if parsed.scheme != "https":
@@ -356,8 +379,34 @@ async def _request_with_retry(
 
     Retried: network errors, timeouts, 5xx and 429. Not retried: any other 4xx
     — that is a statement about the request, not about the moment — and
-    :class:`ValueError` from the SSRF guard or :func:`_raise_for_redirect`,
-    which are configuration faults that repeat identically.
+    :class:`ValueError` from :func:`_raise_for_redirect`, a configuration
+    fault that repeats identically.
+
+    The SSRF guard is not inside this loop at all: :func:`_api_get` and
+    :func:`_get_access_token` call :func:`_validate_url_safe` before it. So
+    neither its ValueError nor a :class:`NameResolutionError` from its DNS
+    lookup is retried. For the DNS failure that is a decision (18.12.2026),
+    not an accident of where the call sits:
+
+    - The lookup is a synchronous ``getaddrinfo`` on the event loop. The
+      tools fan out, and on a failure every branch resolves for itself: on
+      18.12.2026 one ``srgssr_video_get_shows`` without a letter filter made
+      27 lookups against a failing resolver stub, one after the other, each
+      blocking the loop. A retry ladder would multiply that by
+      ``RETRY_ATTEMPTS``.
+    - The lookup runs before :func:`_api_get` opens the deadline. Retrying
+      it would spend time that no budget accounts for.
+    - A temporary failure (``EAI_AGAIN``) arrives after the system resolver
+      has already retried on its own terms (glibc: ``options timeout`` and
+      ``attempts`` in resolv.conf).
+
+    Retrying would first need the lookup moved off the loop and under the
+    budget; that is a change of its own. Until then the message tells the
+    caller to try again later.
+
+    A DNS failure *inside* httpx is a different path: the pin cache is warm,
+    a new connection is opened, the resolver fails there. httpx raises
+    :class:`httpx.ConnectError`, and that is retried like any network error.
 
     ``deadline`` is a :func:`time.monotonic` timestamp shared with the caller,
     so a token refresh and the request it authorises spend one budget between
@@ -508,6 +557,26 @@ class NonJsonResponseError(Exception):
         super().__init__(f"HTTP {status_code}: response body is not JSON")
 
 
+class NameResolutionError(Exception):
+    """The API host name could not be resolved; no request went out.
+
+    A network fault, deliberately not a :class:`ValueError`. The SSRF guard
+    raised one here until 18.12.2026, and :func:`_handle_error` read it as a
+    configuration fault: a DNS outage reached the model as
+    "Konfigurationsfehler: SSRF blocked: cannot resolve host 'api.srgssr.ch'
+    ([Errno -2] Name or service not known)". Wrong cause, and the socket's
+    text — the detail OBS-002 keeps away from the model.
+
+    The message names the host and nothing else. The resolver's errno and
+    text are logged as ``dns_resolution_failed`` where the lookup fails, and
+    the original :class:`socket.gaierror` stays attached as ``__cause__``.
+    """
+
+    def __init__(self, host: str) -> None:
+        self.host = host
+        super().__init__(f"cannot resolve host '{host}'")
+
+
 class InputError(Exception):
     """The caller's own values cannot be served, and the caller can change them.
 
@@ -632,6 +701,17 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
             "lesbaren Daten (kein JSON). Mit anderen Parametern lässt sich das nicht "
             "beheben. Später erneut versuchen."
         )
+    # No request went out, so SRG SSR said nothing about its service — the
+    # message must not read like the 503 one ("SRG SSR meldet …"). "Von hier
+    # aus" is as far as the fact goes: the name did not resolve on this
+    # machine. The resolver's text is in the log under `dns_resolution_failed`.
+    # scripts/classify_live_run.py reads "(Namensauflösung fehlgeschlagen)".
+    if isinstance(e, NameResolutionError):
+        return (
+            "Fehler: Der Server von SRG SSR ist von hier aus nicht erreichbar "
+            "(Namensauflösung fehlgeschlagen). An der Anfrage liegt es nicht, "
+            "andere Parameter ändern daran nichts. Später erneut versuchen."
+        )
     # Raised by the tools with a message that already says what to do; the
     # prefix only has to name whose side the fault is on.
     if isinstance(e, InputError):
@@ -685,9 +765,17 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     if isinstance(e, httpx.TimeoutException | TimeoutError):
         return "Fehler: Anfrage hat das Timeout überschritten. Bitte erneut versuchen."
     # Defense-in-Depth (OBS-002): never include str(e) in the user-facing
-    # message — internals like resolved hostnames or socket details (gaierror)
-    # would otherwise reach the LLM. Full exception incl. stacktrace is logged
-    # to stderr via structlog.
+    # message — internals like resolved hostnames or socket details would
+    # otherwise reach the LLM. Full exception incl. stacktrace is logged to
+    # stderr via structlog.
+    #
+    # This branch only guards what reaches it. The SSRF guard's own DNS
+    # failure is NameResolutionError, above; until 18.12.2026 it was a
+    # ValueError and passed the gaierror text through the
+    # "Konfigurationsfehler" branch while this comment named gaierror as
+    # masked. A DNS failure at connect time does land here: httpx wraps it as
+    # ConnectError("[Errno -2] Name or service not known") (measured
+    # 18.12.2026), and only the type name goes out.
     logger.error("unhandled_exception", exc_type=type(e).__name__, exc_info=e)
     return f"Unerwarteter Fehler. Details siehe Server-Log (Typ: {type(e).__name__})."
 

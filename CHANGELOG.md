@@ -42,6 +42,43 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     unveraendert; `error_type` heisst jetzt `InputError` bzw.
     `SourceDataError` statt `ValueError`.
 
+- **Ein DNS-Ausfall heisst nicht mehr «Konfigurationsfehler» und reicht
+  keinen Socket-Text mehr durch.** Der SSRF-Schutz loest den Host vor jeder
+  Anfrage auf und warf bei einem Fehlschlag einen `ValueError`. So kam ein
+  Netzwerkproblem als «Konfigurationsfehler: SSRF blocked: cannot resolve
+  host 'api.srgssr.ch' ([Errno -2] Name or service not known)» beim Modell an
+  — falsche Ursache, im Wortlaut des Sockets, und das, obwohl der Docstring
+  von `_validate_url_safe`, der OBS-002-Kommentar in `_handle_error` und
+  beide READMEs zusicherten, Netz-Details gelangten nicht zum Client. Kein
+  gemessener Vorfall: gefunden beim Trennen der Fehlerarten, bestaetigt am
+  18.12.2026 mit einem Unit-Test, bevor etwas geaendert wurde.
+  - Neuer Fehlertyp `NameResolutionError` (bewusst kein `ValueError`), auch
+    fuer den defensiven Fall einer leeren Aufloesung. Die Meldung: «Fehler:
+    Der Server von SRG SSR ist von hier aus nicht erreichbar
+    (Namensauflösung fehlgeschlagen). An der Anfrage liegt es nicht, andere
+    Parameter ändern daran nichts. Später erneut versuchen.» Kein
+    Socket-Text, keine errno — und bewusst nicht «SRG SSR meldet …» wie beim
+    503: Es ging keine Anfrage hinaus, SRG SSR hat nichts gesagt.
+  - Errno und Text des Resolvers gehen ins Log (`dns_resolution_failed`);
+    der `socket.gaierror` bleibt als `__cause__` erhalten.
+  - **Nicht wiederholt, und das ist entschieden.** Die Aufloesung ist ein
+    synchrones `getaddrinfo` im Event-Loop, sie laeuft vor dem Zeitbudget,
+    und die Werkzeuge faechern auf: Ein `srgssr_video_get_shows` ohne
+    Buchstabenfilter loeste am 18.12.2026 gegen einen scheiternden
+    Resolver-Stub 27-mal nacheinander auf, jedes Mal den Loop blockierend.
+    Eine Wiederholungsleiter haette das vervierfacht. Begruendung im
+    Docstring von `_request_with_retry`, festgehalten von
+    `test_a_dns_failure_is_not_retried`.
+  - Echte SSRF-Abweisungen (falsches Schema, Host ausserhalb der Allowlist,
+    private IP) heissen weiterhin «Konfigurationsfehler». Der Docstring sagt
+    jetzt auch, was dort durchgereicht wird: bei der IP-Blocklist die
+    aufgeloeste Adresse und der gesperrte Bereich.
+  - `scripts/classify_live_run.py` schreibt fuer einen solchen Lauf «keine
+    Anfrage gesendet (Namensaufloesung fehlgeschlagen)» statt «ohne
+    HTTP-Status» — und bewusst nicht «Quelle nicht erreichbar»: Ob die
+    Quelle steht, weiss ein Lauf nicht, dessen Runner den Namen nicht
+    aufloesen konnte.
+
 ### Geändert
 
 - **Ein Timeout heisst im Live-Lauf jetzt «keine Antwort», nicht «ohne

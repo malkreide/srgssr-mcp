@@ -4,6 +4,7 @@ Four questions this file answers: what is retried, how fast, how long, and
 whether the ceilings the constants claim are ceilings the code holds.
 """
 
+import socket
 import time
 
 import httpx
@@ -92,6 +93,26 @@ async def test_a_gateway_redirect_is_not_retried():
     with pytest.raises(ValueError, match="nicht registriert"):
         await h._api_get(URL)
     assert route.call_count == 1
+
+
+async def test_a_dns_failure_is_not_retried(monkeypatch):
+    """Decided 18.12.2026; the reasons are in ``_request_with_retry``'s docstring.
+
+    The temporary kind (``EAI_AGAIN``) on purpose: it is the one a retry looks
+    right for. The lookup is synchronous and the tools fan out, so a ladder
+    here would block the event loop once per attempt per branch, outside the
+    budget. A change to this is a change to that decision, not a fix.
+    """
+    lookups = []
+
+    def _temporarily_failing(*_a, **_kw):
+        lookups.append(1)
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(h.socket, "getaddrinfo", _temporarily_failing)
+    with pytest.raises(h.NameResolutionError):
+        await h._api_get(URL)
+    assert len(lookups) == 1
 
 
 # --- How fast ---------------------------------------------------------------
