@@ -170,9 +170,12 @@ def _resolve_and_validate_addrinfo(hostname: str) -> str:
     is dominated by the OS DNS resolver, which is typically <1 ms on a warm
     cache.
 
-    Raises :class:`ValueError` if any resolved IP is in the SSRF blocklist;
-    this preserves the defense against split-horizon DNS where an attacker
-    might return a mix of public and private addresses.
+    Raises :class:`BlockedAddressError` (a :class:`ValueError`) if any
+    resolved IP is in the SSRF blocklist; this preserves the defense against
+    split-horizon DNS where an attacker might return a mix of public and
+    private addresses. The address and the range are logged as
+    ``ssrf_blocked_address`` and kept in the exception's text, but not
+    passed on to the model.
 
     Raises :class:`NameResolutionError` if the host does not resolve at all.
     That is no violation of the policy but a network fault; the resolver's
@@ -197,9 +200,12 @@ def _resolve_and_validate_addrinfo(hostname: str) -> str:
         ip = ipaddress.ip_address(ip_str)
         for blocked in _BLOCKED_IP_NETWORKS:
             if ip.version == blocked.version and ip in blocked:
-                raise ValueError(
-                    f"SSRF blocked: host '{hostname}' resolves to {ip} which is in blocked range {blocked}"
-                )
+                # Logged here, not left to the tools: the video and audio
+                # listings without a letter filter log only the error *type*
+                # of their fan-out, so once _handle_error masks the address,
+                # this line is the only place it is written down.
+                logger.error("ssrf_blocked_address", host=hostname, ip=str(ip), blocked_range=str(blocked))
+                raise BlockedAddressError(hostname, ip, blocked)
         if first_ip is None:
             first_ip = ip_str
     assert first_ip is not None
@@ -281,9 +287,14 @@ def _validate_url_safe(url: str) -> None:
     Two outcomes besides success, and they are kept apart on purpose:
 
     - :class:`ValueError` on a violation of one of the three controls.
-      :func:`_handle_error` maps it to "Konfigurationsfehler: …" and passes
-      the guard's own text through. For the IP blocklist that text names the
-      resolved address and the range it fell into.
+      :func:`_handle_error` maps it to "Konfigurationsfehler: …". For the
+      scheme and the allowlist it passes the guard's own text through; that
+      text holds only the URL's scheme and host and the allowlist, all
+      fixed in this module and public in the README. The IP blocklist raises
+      :class:`BlockedAddressError`, whose text names the resolved address and
+      the range it fell into: the model gets a fixed message instead, and
+      both go to the log as ``ssrf_blocked_address``. Until 18.12.2026 they
+      reached the model too.
     - :class:`NameResolutionError` when the host does not resolve at all.
       Not a violation and not a configuration fault, but a network one: the
       model gets a fixed message without the resolver's text, which goes to
@@ -557,6 +568,29 @@ class NonJsonResponseError(Exception):
         super().__init__(f"HTTP {status_code}: response body is not JSON")
 
 
+class BlockedAddressError(ValueError):
+    """The API host resolved to an address in the SSRF blocklist; no request went out.
+
+    A real SSRF rejection, so deliberately a :class:`ValueError`: it stays a
+    "Konfigurationsfehler", and the guard tests that match the address in
+    the exception keep holding. What changes is what the model sees. The
+    text below names the resolved address and the blocked range, and until
+    18.12.2026 :func:`_handle_error` passed it on verbatim — internal
+    addressing, from split-horizon DNS for instance, handed to the LLM. The
+    text stays as it is for the log; :func:`_handle_error` answers with a
+    fixed message before its ValueError branch can.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+        blocked: ipaddress.IPv4Network | ipaddress.IPv6Network,
+    ) -> None:
+        self.host = host
+        super().__init__(f"SSRF blocked: host '{host}' resolves to {ip} which is in blocked range {blocked}")
+
+
 class NameResolutionError(Exception):
     """The API host name could not be resolved; no request went out.
 
@@ -718,6 +752,19 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
         return f"Eingabefehler: {e}"
     if isinstance(e, SourceDataError):
         return f"Datenfehler: {e}"
+    # Must come before the ValueError branch, which would pass the address
+    # through. No "später erneut": this is no transient fault to wait out. A
+    # split-horizon resolver gives the same answer every time, and a rebinding
+    # attacker is not something a retry should probe. The address and the
+    # range are in the log under `ssrf_blocked_address`.
+    if isinstance(e, BlockedAddressError):
+        return (
+            f"Konfigurationsfehler: Der SSRF-Schutz hat die Anfrage gestoppt — {e.host} "
+            "löst hier auf eine nicht öffentliche Adresse auf. Das liegt an der Netz- "
+            "oder DNS-Umgebung dieses Servers, nicht an der Anfrage; andere Parameter "
+            "ändern daran nichts. Adresse und gesperrter Bereich stehen im Server-Log "
+            "(ssrf_blocked_address)."
+        )
     if isinstance(e, ValueError):
         return f"Konfigurationsfehler: {e}"
     if isinstance(e, httpx.HTTPStatusError):
