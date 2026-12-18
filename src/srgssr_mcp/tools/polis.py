@@ -17,7 +17,7 @@ from mcp.server.mcpserver import Context
 from pydantic import BaseModel, ConfigDict, Field
 
 from srgssr_mcp._app import mcp
-from srgssr_mcp._http import POLIS_BASE, _api_get, _build_error_response
+from srgssr_mcp._http import POLIS_BASE, InputError, SourceDataError, _api_get, _build_error_response
 from srgssr_mcp._models import (
     Election,
     ElectionsResponse,
@@ -174,7 +174,7 @@ async def _fetch_filtered(endpoint: str, container: tuple[str, ...], params: "Po
     if params.canton:
         location_id = await _canton_location_id(params.canton)
         if location_id is None:
-            raise ValueError(
+            raise InputError(
                 f"Kanton '{params.canton.upper()}' nicht gefunden. Erlaubt sind "
                 f"die 26 Kantonskürzel, z.B. 'ZH', 'BE', 'TI'."
             )
@@ -267,7 +267,7 @@ async def _case_ids_in_range(year_from: int | None, year_to: int | None) -> list
             case_count=len(cached),
             sample_keys=sorted(cached[0])[:15],
         )
-        raise ValueError(
+        raise SourceDataError(
             "Die Abstimmungstage von Polis liessen sich nicht auswerten — das "
             "Datumsfeld hat ein unerwartetes Format. Ohne Jahresfilter abfragen; "
             "die Feldnamen stehen im Server-Log unter 'case_dates_unparseable'."

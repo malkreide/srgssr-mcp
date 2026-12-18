@@ -166,6 +166,9 @@ async def test_weather_no_station_for_coordinates_is_an_error():
     result = await srgssr_weather_current(WeatherForecastInput(latitude=47.3769, longitude=8.5417))
     assert isinstance(result, ToolErrorResponse)
     assert "keinen Standort" in result.message
+    # The caller can fix this with other coordinates — it is not the configuration.
+    assert result.message.startswith("Eingabefehler:"), result.message
+    assert result.error_type == "InputError"
 
 
 @respx.mock
@@ -1222,6 +1225,10 @@ async def test_polis_unknown_canton_is_an_error_not_an_unfiltered_list():
     result = await srgssr_polis_get_votations(PolisListInput(canton="XX"))
     assert isinstance(result, ToolErrorResponse)
     assert "XX" in result.message
+    # It said "Konfigurationsfehler: Kanton 'XX' nicht gefunden" — a typo
+    # reported as if the credentials were wrong.
+    assert result.message.startswith("Eingabefehler:"), result.message
+    assert result.error_type == "InputError"
     _clear_reference_cache()
 
 
@@ -1258,6 +1265,7 @@ async def test_polis_implausible_year_counts_as_unparseable():
     result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
     assert isinstance(result, ToolErrorResponse)
     assert "nicht auswerten" in result.message
+    assert result.message.startswith("Datenfehler:"), result.message
     _clear_reference_cache()
 
 
@@ -1277,6 +1285,7 @@ async def test_polis_unparseable_case_dates_are_an_error():
     result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
     assert isinstance(result, ToolErrorResponse)
     assert "nicht auswerten" in result.message
+    assert result.message.startswith("Datenfehler:"), result.message
     _clear_reference_cache()
 
 
@@ -2304,6 +2313,22 @@ async def test_oauth_token_refresh_posts_to_token_url(monkeypatch):
     assert request.headers["Authorization"].startswith("Basic ")
     assert _server._token_cache["access_token"] == "fresh-token"
     assert _server._token_cache["expires_at"] > 0
+
+
+def test_handle_error_names_an_input_error_as_such():
+    msg = _server._handle_error(_http_mod.InputError("Kanton 'XX' nicht gefunden."))
+    assert msg == "Eingabefehler: Kanton 'XX' nicht gefunden."
+
+
+def test_handle_error_names_a_source_data_error_as_such():
+    msg = _server._handle_error(_http_mod.SourceDataError("Datumsfeld unlesbar."))
+    assert msg == "Datenfehler: Datumsfeld unlesbar."
+
+
+@pytest.mark.parametrize("cls", ["InputError", "SourceDataError"])
+def test_tool_errors_are_not_value_errors(cls):
+    """The ValueError branch means configuration; a tool's own error must not fall into it."""
+    assert not issubclass(getattr(_http_mod, cls), ValueError)
 
 
 def test_handle_error_value_error_returns_config_message():

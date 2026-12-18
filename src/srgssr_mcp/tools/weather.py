@@ -4,7 +4,7 @@ from mcp.server.mcpserver import Context
 from pydantic import BaseModel, ConfigDict, Field
 
 from srgssr_mcp._app import mcp
-from srgssr_mcp._http import WEATHER_BASE, _api_get, _build_error_response, _query_variants
+from srgssr_mcp._http import WEATHER_BASE, InputError, _api_get, _build_error_response, _query_variants
 from srgssr_mcp._models import (
     ToolErrorResponse,
     WeatherCurrent,
@@ -177,7 +177,7 @@ async def _resolve_geolocation_id(latitude: float, longitude: float) -> str:
         candidate = entry.get("id")
         if candidate is not None:
             return str(candidate)
-    raise ValueError(
+    raise InputError(
         f"Für die Koordinaten {latitude:.4f}, {longitude:.4f} liefert SRF Meteo "
         f"keinen Standort. Nur Schweizer Koordinaten sind abgedeckt; alternativ "
         f"eine geolocation_id aus srgssr_weather_search_location übergeben."
