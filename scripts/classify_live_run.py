@@ -123,6 +123,15 @@ _TIMEOUT = re.compile(r"\bTimeout überschritten\b")
 NON_JSON = "kein JSON"
 _NON_JSON = re.compile(r"\bHTTP (\d{3}) geantwortet, aber nicht mit lesbaren Daten \(kein JSON\)")
 
+# Der Name `api.srgssr.ch` liess sich nicht aufloesen, es ging keine Anfrage
+# hinaus. Bis zum 18.12.2026 hiess das «Konfigurationsfehler: SSRF blocked:
+# cannot resolve host …» und waere hier «ohne HTTP-Status» geworden. Bewusst
+# nicht «Quelle nicht erreichbar»: Ob die Quelle steht, weiss der Lauf nicht —
+# gescheitert ist die Namensaufloesung auf dem Runner. Erkannt wird die
+# Meldung des Werkzeugs (`_handle_error`); der Test haelt beide gegeneinander.
+DNS = "Namensaufloesung"
+_DNS = re.compile(r"\(Namensauflösung fehlgeschlagen\)")
+
 
 Kind = int | str | tuple[str, int] | None
 
@@ -130,7 +139,8 @@ Kind = int | str | tuple[str, int] | None
 def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, Kind]]:
     """(Testname, Art) je gefallenem Testfall.
 
-    Die Art ist ein HTTP-Status, `TIMEOUT`, `(NON_JSON, Status)` oder None.
+    Die Art ist ein HTTP-Status, `TIMEOUT`, `DNS`, `(NON_JSON, Status)` oder
+    None.
 
     Gelesen wird nur das `message`-Attribut, nicht der Traceback: Dort steht
     auch der Quelltext des Tests, und ein Kommentar mit «Fehler 404» darin
@@ -150,6 +160,8 @@ def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, Kind]]:
                         kind = (NON_JSON, int(non_json.group(1)))
                     elif _TIMEOUT.search(message):
                         kind = TIMEOUT
+                    elif _DNS.search(message):
+                        kind = DNS
                     else:
                         kind = None
                     cases.append((case.get("name") or "?", kind))
@@ -160,13 +172,15 @@ def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, Kind]]:
 def _describe_failures(cases: list[tuple[str, Kind]]) -> str:
     """Was gefallen ist, in einer Zeile — mit der Frage, ob die Quelle antwortete."""
     kinds = {kind for _, kind in cases}
-    if kinds <= UNREACHABLE | {TIMEOUT}:
+    if kinds <= UNREACHABLE | {TIMEOUT, DNS}:
         parts = []
-        codes = sorted(k for k in kinds if k != TIMEOUT)
+        codes = sorted(k for k in kinds if k not in (TIMEOUT, DNS))
         if codes:
             parts.append(f"Quelle nicht erreichbar (HTTP {'/'.join(str(c) for c in codes)})")
         if TIMEOUT in kinds:
             parts.append("keine Antwort im Zeitbudget (Timeout)")
+        if DNS in kinds:
+            parts.append("keine Anfrage gesendet (Namensaufloesung fehlgeschlagen)")
         names = ", ".join(name for name, _ in cases)
         return f" — {' bzw. '.join(parts)}, ueber das Schema sagt dieser Lauf nichts: {names}"
 
@@ -177,6 +191,8 @@ def _describe_failures(cases: list[tuple[str, Kind]]) -> str:
             return f"HTTP {kind[1]}, Antwort {kind[0]}"
         if kind == TIMEOUT:
             return "Timeout, keine Antwort im Zeitbudget"
+        if kind == DNS:
+            return "Namensaufloesung fehlgeschlagen, keine Anfrage gesendet"
         if kind in UNREACHABLE:
             return f"HTTP {kind}, Quelle nicht erreichbar"
         return f"HTTP {kind}"

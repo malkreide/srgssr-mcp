@@ -2464,13 +2464,65 @@ def test_validate_url_safe_rejects_ipv6_unique_local(monkeypatch):
         _server._validate_url_safe("https://api.srgssr.ch/foo")
 
 
-def test_validate_url_safe_rejects_dns_failure(monkeypatch):
-    def _boom(*_a, **_kw):
-        raise _socket.gaierror("temporary failure in name resolution")
+# Ein Host, der sich nicht aufloesen laesst, ist kein SSRF-Befund, sondern ein
+# Netzwerkfehler. Bis zum 18.12.2026 kam ein DNS-Ausfall als
+# «Konfigurationsfehler: SSRF blocked: cannot resolve host 'api.srgssr.ch'
+# ([Errno -2] Name or service not known)» beim Modell an — falsche Ursache, im
+# Wortlaut des Sockets. Kein gemessener Vorfall: bestaetigt mit der Sonde,
+# die diese Tests jetzt sind. Der Test hier stand vorher auf `ValueError` und
+# hielt damit genau diesen Fehler fest.
 
-    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _boom)
-    with _pytest.raises(ValueError, match="cannot resolve"):
+
+def _unresolvable(*_a, **_kw):
+    raise _socket.gaierror(_socket.EAI_NONAME, "Name or service not known")
+
+
+def test_validate_url_safe_rejects_dns_failure(monkeypatch):
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _unresolvable)
+    with _pytest.raises(_http_mod.NameResolutionError) as exc:
         _server._validate_url_safe("https://api.srgssr.ch/foo")
+    assert exc.value.host == "api.srgssr.ch"
+    assert "Name or service not known" not in str(exc.value), "the resolver's text belongs in the log"
+    assert isinstance(exc.value.__cause__, _socket.gaierror), "the original error must stay reachable"
+
+
+def test_an_empty_resolution_is_a_resolution_failure(monkeypatch):
+    """No addresses means nothing to connect to — the same fault, not an SSRF finding."""
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", lambda *a, **kw: [])
+    with _pytest.raises(_http_mod.NameResolutionError):
+        _server._validate_url_safe("https://api.srgssr.ch/foo")
+
+
+def test_a_resolution_failure_is_not_a_value_error():
+    """The ValueError branch means configuration; a DNS outage must not fall into it."""
+    assert not issubclass(_http_mod.NameResolutionError, ValueError)
+
+
+def test_handle_error_names_a_dns_failure_as_a_network_fault():
+    msg = _server._handle_error(_http_mod.NameResolutionError("api.srgssr.ch"))
+    assert msg.startswith("Fehler: Der Server von SRG SSR ist von hier aus nicht erreichbar"), msg
+    assert "(Namensauflösung fehlgeschlagen)" in msg
+    assert "andere Parameter" in msg, "the point for the model: retrying with other input will not help"
+    assert "Später erneut versuchen" in msg
+    assert "Konfigurationsfehler" not in msg
+
+
+@respx.mock
+async def test_dns_failure_reaches_the_model_without_socket_text(monkeypatch, caplog):
+    """End to end through a tool: the model gets the cause, the log gets the resolver's words."""
+    from srgssr_mcp.tools.polis import _clear_reference_cache
+
+    _clear_reference_cache()  # a cached case list from an earlier test would skip the lookup
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _unresolvable)
+    result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
+    assert isinstance(result, ToolErrorResponse)
+    assert result.error_type == "NameResolutionError"
+    assert "(Namensauflösung fehlgeschlagen)" in result.message, result.message
+    for leak in ("Errno", "Name or service not known", "gaierror", "SSRF", "Konfigurationsfehler"):
+        assert leak not in result.message, f"{leak!r} reached the model"
+    # The resolver's words move to the log, not away.
+    assert "dns_resolution_failed" in caplog.text
+    assert "Name or service not known" in caplog.text
 
 
 def test_validate_url_safe_rejects_when_any_resolved_ip_is_blocked(monkeypatch):

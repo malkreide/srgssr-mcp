@@ -84,6 +84,13 @@ def non_json_message(status: int = 200) -> str:
     return f"AssertionError: NonJsonResponseError: {_handle_error(NonJsonResponseError(status))}"
 
 
+def dns_message() -> str:
+    """Was das Werkzeug meldet, wenn der Name nicht aufgeloest wurde — nicht abgeschrieben."""
+    from srgssr_mcp._http import NameResolutionError, _handle_error
+
+    return f"AssertionError: NameResolutionError: {_handle_error(NameResolutionError('api.srgssr.ch'))}"
+
+
 def cli(*extra: str) -> tuple[str, str]:
     """Ruft `main` mit gesetztem $GITHUB_OUTPUT und liest zurueck, was ankam."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -276,6 +283,24 @@ class FailureDetailTest(unittest.TestCase):
         self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
         self.assertIn("test_a (HTTP 200, Antwort kein JSON)", reason)
         self.assertIn("test_b (HTTP 503, Quelle nicht erreichbar)", reason)
+
+    def test_ein_dns_ausfall_heisst_nicht_drift(self):
+        """Kein gemessener Lauf: der Fall, fuer den die Meldung seit 18.12.2026 steht."""
+        state, reason = self._state(cases(*((name, dns_message()) for name in self.POLIS)))
+        self.assertEqual(state, clr.FINDING, "ein Ausfall gehoert weiter ins Issue")
+        self.assertIn("keine Anfrage gesendet (Namensaufloesung fehlgeschlagen)", reason)
+        self.assertIn("ueber das Schema sagt dieser Lauf nichts", reason)
+        self.assertNotIn("ohne HTTP-Status", reason)
+        self.assertNotIn("Quelle nicht erreichbar", reason, "ob die Quelle steht, weiss der Lauf nicht")
+
+    def test_ein_dns_ausfall_neben_einer_zusicherung(self):
+        """Nicht alles ein Ausfall: jeder Fall wird einzeln benannt."""
+        _, reason = self._state(
+            cases(("test_a", dns_message()), ("test_b", "AssertionError: expected a schedule for srf-1"))
+        )
+        self.assertIn("test_a (Namensaufloesung fehlgeschlagen, keine Anfrage gesendet)", reason)
+        self.assertIn("test_b (ohne HTTP-Status)", reason)
+        self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
 
     def test_der_status_der_antwort_ohne_json_wird_gelesen(self):
         _, reason = self._state(cases(("test_a", non_json_message(204))))
