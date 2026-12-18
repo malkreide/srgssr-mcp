@@ -70,14 +70,43 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     Docstring von `_request_with_retry`, festgehalten von
     `test_a_dns_failure_is_not_retried`.
   - Echte SSRF-Abweisungen (falsches Schema, Host ausserhalb der Allowlist,
-    private IP) heissen weiterhin «Konfigurationsfehler». Der Docstring sagt
-    jetzt auch, was dort durchgereicht wird: bei der IP-Blocklist die
-    aufgeloeste Adresse und der gesperrte Bereich.
+    private IP) heissen weiterhin «Konfigurationsfehler». Dass die
+    IP-Blocklist dabei die aufgeloeste Adresse durchreichte, stand danach
+    zuerst nur im Docstring; behoben im naechsten Eintrag.
   - `scripts/classify_live_run.py` schreibt fuer einen solchen Lauf «keine
     Anfrage gesendet (Namensaufloesung fehlgeschlagen)» statt «ohne
     HTTP-Status» — und bewusst nicht «Quelle nicht erreichbar»: Ob die
     Quelle steht, weiss ein Lauf nicht, dessen Runner den Namen nicht
     aufloesen konnte.
+
+- **Eine SSRF-Abweisung wegen einer nicht oeffentlichen Adresse nennt dem
+  Modell die Adresse nicht mehr.** Loeste `api.srgssr.ch` auf eine private,
+  Loopback-, Link-Local- oder andere gesperrte Adresse auf, bekam das Modell
+  «Konfigurationsfehler: SSRF blocked: host 'api.srgssr.ch' resolves to
+  10.20.30.40 which is in blocked range 10.0.0.0/8» — interne Adressierung,
+  etwa aus einem Split-Horizon-DNS, an das LLM weitergegeben, entgegen der
+  Zusicherung von OBS-002. Kein gemessener Vorfall: bestaetigt am
+  18.12.2026 mit einem Unit-Test fuer IPv4, die Metadaten-Adresse und IPv6,
+  bevor etwas geaendert wurde.
+  - Neuer Fehlertyp `BlockedAddressError`, bewusst **doch** ein
+    `ValueError`: Es ist eine echte SSRF-Abweisung und heisst weiterhin
+    «Konfigurationsfehler». `error_type` heisst jetzt `BlockedAddressError`.
+  - Die Meldung: «Konfigurationsfehler: Der SSRF-Schutz hat die Anfrage
+    gestoppt — api.srgssr.ch löst hier auf eine nicht öffentliche Adresse
+    auf. Das liegt an der Netz- oder DNS-Umgebung dieses Servers, nicht an
+    der Anfrage; andere Parameter ändern daran nichts. Adresse und
+    gesperrter Bereich stehen im Server-Log (ssrf_blocked_address).» Ohne
+    «spaeter erneut»: Das ist keine voruebergehende Stoerung. Ein
+    Split-Horizon-Resolver antwortet jedes Mal gleich, und einen
+    Rebinding-Angriff soll kein Wiederholungsrat ausloten.
+  - Adresse und Bereich gehen ins Log (`ssrf_blocked_address`, Stufe
+    `error`), und zwar am Schutz selbst: Video- und Audio-Listen ohne
+    Buchstabenfilter protokollieren bei ihrem Fan-out nur den Fehlertyp —
+    ohne diese Zeile staende die Adresse nach der Maskierung in keinem Log.
+  - Der Text der Exception bleibt unveraendert, die bestehenden Tests des
+    Schutzes halten ihn fest. Schema- und Allowlist-Abweisungen reichen ihren
+    Text weiter durch: Er enthaelt nur Schema und Host der URL und die
+    Allowlist, alles im Modul festgelegt und im README oeffentlich.
 
 ### Geändert
 

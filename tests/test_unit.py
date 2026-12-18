@@ -2537,6 +2537,41 @@ def test_validate_url_safe_rejects_when_any_resolved_ip_is_blocked(monkeypatch):
         _server._validate_url_safe("https://api.srgssr.ch/foo")
 
 
+# Eine Abweisung wegen einer nicht oeffentlichen Adresse bleibt
+# «Konfigurationsfehler». Bis zum 18.12.2026 reichte sie aber den Text des
+# Schutzes ans Modell durch — samt aufgeloester Adresse und gesperrtem Bereich,
+# also genau die internen Netzdetails, die OBS-002 vom Modell fernhalten soll.
+# Die Tests oben halten fest, dass die Exception sie weiter traegt: fuers Log.
+
+
+@_pytest.mark.parametrize(
+    ("ip", "blocked"),
+    [("10.20.30.40", "10.0.0.0/8"), ("169.254.169.254", "169.254.0.0/16"), ("fd12:3456::1", "fc00::/7")],
+    ids=["rfc1918", "metadata", "ipv6-ula"],
+)
+@respx.mock
+async def test_a_blocked_address_reaches_the_model_without_the_address(monkeypatch, caplog, ip, blocked):
+    """End to end through the video listing without a letter filter.
+
+    That path on purpose: its fan-out logs only the error *type*
+    (`show_bucket_failed`, `tool_failed`), so once the message is masked, the
+    guard's own log line is the only place the address is written down.
+    """
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", lambda *a, **kw: _fake_addrinfo(ip))
+    result = await srgssr_video_get_shows(VideoShowsInput(business_unit=BusinessUnit.SRF))
+    assert isinstance(result, ToolErrorResponse)
+    assert result.error_type == "BlockedAddressError"
+    msg = result.message
+    assert ip not in msg, f"the resolved address reached the model: {msg}"
+    assert blocked not in msg, f"the blocked range reached the model: {msg}"
+    assert msg.startswith("Konfigurationsfehler:"), msg
+    assert "nicht öffentliche Adresse" in msg
+    assert "andere Parameter" in msg, "the point for the model: retrying with other input will not help"
+    assert "ssrf_blocked_address" in caplog.text
+    assert ip in caplog.text
+    assert blocked in caplog.text
+
+
 def test_validate_url_safe_accepts_public_srgssr_host(monkeypatch):
     monkeypatch.setattr(_http_mod.socket, "getaddrinfo", lambda *a, **kw: _fake_addrinfo("63.178.6.210"))
     # No exception means the URL passed all three controls.
