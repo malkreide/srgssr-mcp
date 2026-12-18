@@ -28,6 +28,20 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
   - Echte Konfigurationsfehler (fehlende Zugangsdaten, SSRF-Schutz,
     Gateway-Umleitung) heissen weiterhin «Konfigurationsfehler».
 
+- **Eingabe- und Datenfehler der Werkzeuge heissen nicht mehr
+  «Konfigurationsfehler».** Die Werkzeuge warfen fuer ihre eigenen Befunde
+  einen `ValueError`, und `_handle_error` liest jeden `ValueError` als
+  Konfigurationsfehler. Ein Tippfehler im Kantonskuerzel kam so als
+  «Konfigurationsfehler: Kanton 'XX' nicht gefunden» zurueck — als lege es
+  an den Zugangsdaten.
+  - `InputError` → «Eingabefehler: …»: unbekanntes Kantonskuerzel (Polis),
+    Koordinaten ohne Standort (SRF Meteo).
+  - `SourceDataError` → «Datenfehler: …»: Abstimmungstage, deren Datumsfeld
+    sich nicht lesen laesst (Polis).
+  - Beide bewusst keine `ValueError`. Der Meldungstext dahinter ist
+    unveraendert; `error_type` heisst jetzt `InputError` bzw.
+    `SourceDataError` statt `ValueError`.
+
 ### Geändert
 
 - **Ein Timeout heisst im Live-Lauf jetzt «keine Antwort», nicht «ohne

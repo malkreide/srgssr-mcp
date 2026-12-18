@@ -508,6 +508,27 @@ class NonJsonResponseError(Exception):
         super().__init__(f"HTTP {status_code}: response body is not JSON")
 
 
+class InputError(Exception):
+    """The caller's own values cannot be served, and the caller can change them.
+
+    Not a :class:`ValueError`, which :func:`_handle_error` reads as a
+    configuration fault. Raised by the tools: an unknown canton abbreviation,
+    coordinates SRF Meteo has no location for. They used to be ValueErrors
+    and came back as "Konfigurationsfehler: Kanton 'XX' nicht gefunden …" —
+    a typo in a parameter, reported as if the credentials were wrong.
+    """
+
+
+class SourceDataError(Exception):
+    """The source answered, but a field in it could not be read.
+
+    Neither the caller's input nor the configuration: Polis cases whose date
+    field has an unexpected format. Kept apart from :class:`InputError` for
+    the same reason as from ValueError — different values from the caller
+    will not change it.
+    """
+
+
 def _json_or_raise(resp: httpx.Response, url: str, *, log_body: bool = True) -> dict:
     """``resp.json()``, with a reply that is not JSON named as such.
 
@@ -611,6 +632,12 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
             "lesbaren Daten (kein JSON). Mit anderen Parametern lässt sich das nicht "
             "beheben. Später erneut versuchen."
         )
+    # Raised by the tools with a message that already says what to do; the
+    # prefix only has to name whose side the fault is on.
+    if isinstance(e, InputError):
+        return f"Eingabefehler: {e}"
+    if isinstance(e, SourceDataError):
+        return f"Datenfehler: {e}"
     if isinstance(e, ValueError):
         return f"Konfigurationsfehler: {e}"
     if isinstance(e, httpx.HTTPStatusError):
