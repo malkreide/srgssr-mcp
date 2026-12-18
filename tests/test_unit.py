@@ -1056,6 +1056,81 @@ async def test_polis_gateway_503_reaches_the_caller_as_unreachable(caplog):
     assert "messaging.adaptors.http.flow.ServiceUnavailable" in caplog.text
 
 
+# Am 29.11.2026 antwortete `polis-api/v2/cases` mit HTTP 200 und einem Rumpf,
+# der kein JSON war («Expecting value: line 1 column 1 (char 0)»). Alle drei
+# Polis-Werkzeuge meldeten daraufhin «Konfigurationsfehler» samt Parsertext.
+
+
+def test_handle_error_names_a_non_json_reply_instead_of_a_config_fault():
+    msg = _server._handle_error(_http_mod.NonJsonResponseError(200))
+    assert msg.startswith("Fehler: SRG SSR hat mit HTTP 200 geantwortet"), msg
+    assert "kein JSON" in msg
+    assert "anderen Parametern" in msg, "the point for the model: retrying with other input will not help"
+    assert "Konfigurationsfehler" not in msg
+
+
+def test_a_non_json_reply_is_not_a_value_error():
+    """The ValueError branch is for configuration faults; a parser error must not fall into it."""
+    assert not issubclass(_http_mod.NonJsonResponseError, ValueError)
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    ("body", "content_type"),
+    [("", None), ("<html><body>Wartungsarbeiten</body></html>", "text/html")],
+    ids=["empty", "html"],
+)
+async def test_polis_non_json_reply_reaches_the_caller_as_such(caplog, body, content_type):
+    """End to end, in the 29.11. shape: HTTP 200, a body that is not JSON."""
+    from srgssr_mcp.tools.polis import _clear_reference_cache
+
+    _clear_reference_cache()  # a cached case list from an earlier test would skip the request
+    headers = {"content-type": content_type} if content_type else {}
+    respx.get(POLIS_CASES).mock(return_value=httpx.Response(200, text=body, headers=headers))
+    result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
+    assert isinstance(result, ToolErrorResponse)
+    assert result.error_type == "NonJsonResponseError"
+    assert result.message.startswith("Fehler: SRG SSR hat mit HTTP 200 geantwortet"), result.message
+    assert "Konfigurationsfehler" not in result.message
+    assert "Expecting value" not in result.message, "parser text leaked into the model-facing message"
+    # The body is what tells a maintenance page from an empty reply — it goes to the log.
+    assert "upstream_non_json" in caplog.text
+    if body:
+        assert "Wartungsarbeiten" in caplog.text
+
+
+@respx.mock
+async def test_the_non_json_message_carries_the_real_status():
+    """A 204 with no body is no JSON either — and the message must not say 200."""
+    from srgssr_mcp.tools.polis import _clear_reference_cache
+
+    _clear_reference_cache()
+    respx.get(POLIS_CASES).mock(return_value=httpx.Response(204))
+    result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
+    assert isinstance(result, ToolErrorResponse)
+    assert "HTTP 204" in result.message, result.message
+
+
+@respx.mock
+async def test_a_non_json_token_reply_is_named_but_its_body_never_logged(monkeypatch, caplog):
+    """The token endpoint's body is where a working token lives — even when it is not JSON."""
+    monkeypatch.setenv("SRGSSR_CONSUMER_KEY", "k")
+    monkeypatch.setenv("SRGSSR_CONSUMER_SECRET", "s")
+    _server.get_settings.cache_clear()
+    _server._token_cache["access_token"] = None
+    _server._token_cache["expires_at"] = 0.0
+    respx.post(_server.TOKEN_URL).mock(
+        return_value=httpx.Response(200, text="access_token=TOPSECRET123&expires_in=3600")
+    )
+    try:
+        with pytest.raises(_http_mod.NonJsonResponseError):
+            await _server._get_access_token()
+    finally:
+        _server.get_settings.cache_clear()
+    assert "upstream_non_json" in caplog.text
+    assert "TOPSECRET123" not in caplog.text, "token endpoint body reached the log"
+
+
 @respx.mock
 async def test_epg_get_programs_handles_404():
     respx.get(_epg_station()).mock(return_value=httpx.Response(404, text="Not Found"))
