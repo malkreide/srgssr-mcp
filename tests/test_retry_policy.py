@@ -297,3 +297,66 @@ async def test_bad_credentials_still_fail_fast(monkeypatch):
     with pytest.raises(httpx.HTTPStatusError):
         await h._api_get(URL)
     assert token_route.call_count == 1
+
+
+# --- Giving up leaves a trace -----------------------------------------------
+#
+# From 14.12.2026 on, every video call hung for the whole budget. The log held
+# the token request and then `tool_failed` with an empty error: httpx records a
+# request only once a response arrives, and str(TimeoutError()) is "". Which
+# URL had hung, and for how long, stood in no line at all.
+
+
+def _gave_up(caplog) -> list[dict]:
+    return [r.msg for r in caplog.records if isinstance(r.msg, dict) and r.msg.get("event") == "http_gave_up"]
+
+
+@respx.mock
+async def test_a_request_cut_by_the_budget_says_where_and_how_long(monkeypatch, real_sleep, caplog):
+    """The incident's shape: one request, no answer, the budget runs out."""
+    respx.get(URL).mock(return_value=httpx.Response(200, json={}))
+    await h._api_get(URL)  # warm-up outside the budget, as in the deadline test
+
+    monkeypatch.setattr(h, "RETRY_TOTAL_BUDGET", _BUDGET)
+
+    async def _hang(request):
+        await real_sleep(_SLOW_RESPONSE)
+        return httpx.Response(200, json={})
+
+    respx.get(URL).mock(side_effect=_hang)
+    with pytest.raises(TimeoutError):
+        await h._api_get(URL, params={"bu": "srf"})
+
+    [event] = _gave_up(caplog)
+    assert event["url"] == URL
+    assert event["params"] == {"bu": "srf"}
+    assert event["attempts"] == 1
+    assert event["exc_type"] == "TimeoutError"
+    # The duration is the point of the line, so it has to be the real one.
+    assert _BUDGET / 2 <= event["elapsed_sec"] < _CUT_BY
+
+
+@respx.mock
+async def test_exhausted_retries_say_how_many_went_out(caplog):
+    respx.get(URL).mock(return_value=httpx.Response(503))
+    with pytest.raises(httpx.HTTPStatusError):
+        await h._api_get(URL)
+    [event] = _gave_up(caplog)
+    assert event["attempts"] == RETRY_ATTEMPTS
+    assert event["exc_type"] == "HTTPStatusError"
+
+
+@respx.mock
+async def test_a_4xx_is_an_answer_not_a_give_up(caplog):
+    """A 404 came back on the first try; there is nothing to give up on."""
+    respx.get(URL).mock(return_value=httpx.Response(404))
+    with pytest.raises(httpx.HTTPStatusError):
+        await h._api_get(URL)
+    assert _gave_up(caplog) == []
+
+
+@respx.mock
+async def test_a_success_after_a_retry_leaves_no_give_up(caplog):
+    respx.get(URL).mock(side_effect=[httpx.Response(503), httpx.Response(200, json={})])
+    await h._api_get(URL)
+    assert _gave_up(caplog) == []

@@ -62,8 +62,11 @@ failing». Dass die Quelle gar nicht geantwortet hatte — und zwar nur Polis �
 stand allein im Log.
 
 Ein Schema laesst sich nur an einer Antwort pruefen. Meldet das Gateway 502,
-503 oder 504, kam keine, und der Lauf sagt ueber das Schema nichts. Er bleibt
-trotzdem ein `finding`: ein Werkzeug, das seit Tagen nicht antwortet, gehoert
+503 oder 504, kam keine, und der Lauf sagt ueber das Schema nichts. Dasselbe
+gilt fuer einen Timeout: Vom 14.12.2026 an hingen die Video-Abfragen jedes Mal
+das ganze Zeitbudget lang, und im Issue stand dafuer «ohne HTTP-Status» — die
+Lesart einer gefallenen Zusicherung. Der Lauf
+bleibt trotzdem ein `finding`: ein Werkzeug, das seit Tagen nicht antwortet, gehoert
 ins Issue. Aber der Grund nennt jetzt die gefallenen Tests und ihren Status,
 damit das Issue selbst sagt, was ein Blick ins Log sonst erst zeigen muss.
 
@@ -103,9 +106,17 @@ _STATUS = re.compile(r"\bFehler (\d{3})\b")
 # Standardbibliothek, der Test haelt beide gegeneinander.
 UNREACHABLE = frozenset({502, 503, 504})
 
+# Die Quelle hat innerhalb des Zeitbudgets gar nicht geantwortet. Ein Timeout
+# hat keinen Status, und «ohne HTTP-Status» hiess bis dahin: eine Zusicherung
+# ist gefallen, also womoeglich eine Drift. Vom 14.12.2026 an standen die
+# haengenden Video- und Audio-Abfragen genau so im Issue. Erkannt wird die
+# Meldung des Werkzeugs (`_handle_error`); der Test haelt beide gegeneinander.
+TIMEOUT = "Timeout"
+_TIMEOUT = re.compile(r"\bTimeout überschritten\b")
 
-def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, int | None]]:
-    """(Testname, HTTP-Status oder None) je gefallenem Testfall.
+
+def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, int | str | None]]:
+    """(Testname, HTTP-Status, `TIMEOUT` oder None) je gefallenem Testfall.
 
     Gelesen wird nur das `message`-Attribut, nicht der Traceback: Dort steht
     auch der Quelltext des Tests, und ein Kommentar mit «Fehler 404» darin
@@ -116,28 +127,42 @@ def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, int | None]]:
         for case in s.iter("testcase"):
             for child in case:
                 if child.tag in ("failure", "error"):
-                    match = _STATUS.search(child.get("message") or "")
-                    cases.append((case.get("name") or "?", int(match.group(1)) if match else None))
+                    message = child.get("message") or ""
+                    match = _STATUS.search(message)
+                    if match:
+                        kind: int | str | None = int(match.group(1))
+                    elif _TIMEOUT.search(message):
+                        kind = TIMEOUT
+                    else:
+                        kind = None
+                    cases.append((case.get("name") or "?", kind))
                     break
     return cases
 
 
-def _describe_failures(cases: list[tuple[str, int | None]]) -> str:
+def _describe_failures(cases: list[tuple[str, int | str | None]]) -> str:
     """Was gefallen ist, in einer Zeile — mit der Frage, ob die Quelle antwortete."""
-    statuses = {status for _, status in cases}
-    if statuses <= UNREACHABLE:
-        codes = "/".join(str(s) for s in sorted(statuses))
+    kinds = {kind for _, kind in cases}
+    if kinds <= UNREACHABLE | {TIMEOUT}:
+        parts = []
+        codes = sorted(k for k in kinds if k != TIMEOUT)
+        if codes:
+            parts.append(f"Quelle nicht erreichbar (HTTP {'/'.join(str(c) for c in codes)})")
+        if TIMEOUT in kinds:
+            parts.append("keine Antwort im Zeitbudget (Timeout)")
         names = ", ".join(name for name, _ in cases)
-        return f" — Quelle nicht erreichbar (HTTP {codes}), ueber das Schema sagt dieser Lauf nichts: {names}"
+        return f" — {' bzw. '.join(parts)}, ueber das Schema sagt dieser Lauf nichts: {names}"
 
-    def label(status: int | None) -> str:
-        if status is None:
+    def label(kind: int | str | None) -> str:
+        if kind is None:
             return "ohne HTTP-Status"
-        if status in UNREACHABLE:
-            return f"HTTP {status}, Quelle nicht erreichbar"
-        return f"HTTP {status}"
+        if kind == TIMEOUT:
+            return "Timeout, keine Antwort im Zeitbudget"
+        if kind in UNREACHABLE:
+            return f"HTTP {kind}, Quelle nicht erreichbar"
+        return f"HTTP {kind}"
 
-    return ": " + ", ".join(f"{name} ({label(status)})" for name, status in cases)
+    return ": " + ", ".join(f"{name} ({label(kind)})" for name, kind in cases)
 
 
 def classify(
