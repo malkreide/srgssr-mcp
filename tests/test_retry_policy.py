@@ -6,6 +6,7 @@ whether the ceilings the constants claim are ceilings the code holds.
 
 import asyncio
 import socket
+import struct
 import time
 
 import httpx
@@ -231,6 +232,40 @@ async def test_a_proxy_refusal_says_where_it_stopped(caplog):
     assert event["url"] == URL
     assert event["attempts"] == 1
     assert event["exc_type"] == "ProxyError"
+
+
+# A hang-up mid-exchange stays retried (20.12.2026). Its type does not say
+# whether it lasts — a peer that dropped one connection may well answer the
+# next — and nothing in it argues for an exception to the rule for transport
+# errors. Unlike the two exits above, this is the default, pinned down so a
+# future exit list does not take it along. FIN and RST: the same event comes
+# as RemoteProtocolError and as ReadError (measured).
+
+
+@pytest.mark.parametrize("rst", [False, True], ids=["fin", "rst"])
+async def test_a_hang_up_is_retried(rst):
+    connections = []
+
+    async def peer(reader, writer):
+        connections.append(1)
+        await reader.readuntil(b"\r\n\r\n")
+        if len(connections) == 1:
+            if rst:  # linger on, timeout 0: close sends RST instead of FIN
+                writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            writer.close()
+            return
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    h._http_client = httpx.AsyncClient(trust_env=False)  # conftest closes it
+    try:
+        resp = await h._request_with_retry("GET", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/")
+    finally:
+        server.close()
+    assert resp.status_code == 200
+    assert len(connections) == 2
 
 
 # --- How fast ---------------------------------------------------------------

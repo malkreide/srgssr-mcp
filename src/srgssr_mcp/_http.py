@@ -968,6 +968,31 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
             "die Anfrage hat SRG SSR nicht erreicht. An der Anfrage liegt es nicht, andere "
             "Parameter ändern daran nichts. Später erneut versuchen."
         )
+    # The connection was up, and then no complete answer came: the peer hung
+    # up mid-exchange, or what arrived was no HTTP. Measured 20.12.2026 at
+    # the source before the response, mid-body and at a proxy on the CONNECT,
+    # over plain text and TLS alike: the same hang-up is RemoteProtocolError
+    # with FIN and ReadError with RST (ConnectionResetError at the root). Both
+    # or neither — one message. Until then both fell through to "Unerwarteter
+    # Fehler". Who hung up, SRG SSR or something in between, the error does
+    # not say, so the message does not either. The request may have gone out,
+    # so no "keine Anfrage gesendet". scripts/classify_live_run.py reads
+    # "(Antwort unvollständig)".
+    if isinstance(e, httpx.RemoteProtocolError | httpx.ReadError):
+        root = _exception_chain(e)[-1]
+        logger.warning(
+            "upstream_response_incomplete",
+            exc_type=type(e).__name__,
+            root_type=type(root).__name__,
+            detail=str(root)[:200],
+        )
+        return (
+            "Fehler: Auf die Anfrage an SRG SSR kam keine vollständige Antwort "
+            "(Antwort unvollständig) — die Verbindung endete mitten im Austausch, oder was "
+            "ankam, war kein lesbares HTTP. Wer aufgelegt hat, SRG SSR oder ein Netzelement "
+            "dazwischen, ist von hier aus nicht zu sehen. An der Anfrage liegt es nicht, andere "
+            "Parameter ändern daran nichts. Später erneut versuchen."
+        )
     # Defense-in-Depth (OBS-002): never include str(e) in the user-facing
     # message — internals like resolved hostnames or socket details would
     # otherwise reach the LLM. Full exception incl. stacktrace is logged to
@@ -979,10 +1004,10 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # "Konfigurationsfehler" branch while this comment named gaierror as
     # masked. A DNS failure at connect time landed here until 20.12.2026, as
     # ConnectError("[Errno -2] Name or service not known"); it now has its
-    # own branch above, as does httpx.ProxyError since the same day. What
-    # still lands here: the transport errors that are neither, among them
-    # RemoteProtocolError — also what a proxy that hangs up without
-    # answering the CONNECT produces (measured 20.12.2026).
+    # own branch above, as do httpx.ProxyError, RemoteProtocolError and
+    # ReadError since the same day. What still lands here: the transport
+    # errors that are none of these — WriteError among them, the hang-up
+    # while the request is still being sent, which was not measured.
     logger.error("unhandled_exception", exc_type=type(e).__name__, exc_info=e)
     return f"Unerwarteter Fehler. Details siehe Server-Log (Typ: {type(e).__name__})."
 

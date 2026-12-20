@@ -114,6 +114,16 @@ def connect_message(cause: BaseException) -> str:
     return f"AssertionError: ConnectError: {_handle_error(err)}"
 
 
+def incomplete_message() -> str:
+    """Was das Werkzeug meldet, wenn keine vollstaendige Antwort kam — nicht abgeschrieben."""
+    import httpx
+
+    from srgssr_mcp._http import _handle_error
+
+    err = httpx.RemoteProtocolError("Server disconnected without sending a response.")
+    return f"AssertionError: RemoteProtocolError: {_handle_error(err)}"
+
+
 def refused() -> BaseException:
     return ConnectionRefusedError(111, "Connect call failed ('63.178.6.210', 443)")
 
@@ -388,6 +398,24 @@ class FailureDetailTest(unittest.TestCase):
         _, reason = self._state(cases(("test_a", message)))
         self.assertNotIn("HTTP 502", reason)
         self.assertNotIn("Quelle nicht erreichbar", reason)
+
+    def test_eine_unvollstaendige_antwort_heisst_nicht_drift(self):
+        """Aufgelegt mitten im Austausch: Ein Schema laesst sich an keiner Antwort pruefen."""
+        state, reason = self._state(cases(*((name, incomplete_message()) for name in self.POLIS)))
+        self.assertEqual(state, clr.FINDING, "ein Ausfall gehoert weiter ins Issue")
+        self.assertIn("keine vollstaendige Antwort", reason)
+        self.assertIn("ueber das Schema sagt dieser Lauf nichts", reason)
+        self.assertNotIn("ohne HTTP-Status", reason)
+        self.assertNotIn("Quelle nicht erreichbar", reason, "wer aufgelegt hat, sieht der Lauf nicht")
+        self.assertNotIn("keine Anfrage gesendet", reason, "die Anfrage kann hinausgegangen sein")
+
+    def test_eine_unvollstaendige_antwort_neben_einer_zusicherung(self):
+        _, reason = self._state(
+            cases(("test_a", incomplete_message()), ("test_b", "AssertionError: expected a schedule for srf-1"))
+        )
+        self.assertIn("test_a (Antwort unvollstaendig)", reason)
+        self.assertIn("test_b (ohne HTTP-Status)", reason)
+        self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
 
     def test_der_status_der_antwort_ohne_json_wird_gelesen(self):
         _, reason = self._state(cases(("test_a", non_json_message(204))))
