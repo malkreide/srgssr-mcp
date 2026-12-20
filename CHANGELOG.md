@@ -146,11 +146,12 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     (Verbindungsaufbau fehlgeschlagen)» bzw. «(TLS-Aufbau fehlgeschlagen)»
     statt «ohne HTTP-Status», mit «ueber das Schema sagt dieser Lauf
     nichts». Ein DNS-Ausfall in httpx steht dort jetzt wie einer im Schutz.
-  - Unveraendert und als Befund offen: Ein TLS-Fehler wird wie jeder
-    Netzwerkfehler wiederholt, obwohl er nicht von selbst vergeht. Und ein
+  - Ein TLS-Fehler wurde dabei zunaechst weiter wie jeder Netzwerkfehler
+    wiederholt, obwohl er nicht von selbst vergeht; geaendert im Eintrag zu
+    den TLS-Wiederholungen unter «Geändert». Offen bleibt ein
     `httpx.ProxyError` — ein Proxy, der den Tunnel verweigert, am 20.12.2026
-    hinter dem Agent-Proxy gemessen — faellt weiter auf «Unerwarteter
-    Fehler».
+    hinter dem Agent-Proxy gemessen —, der weiter auf «Unerwarteter Fehler»
+    faellt.
 
 ### Geändert
 
@@ -168,6 +169,29 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     einem Timeout weder die URL noch die Dauer in irgendeiner Zeile: httpx
     protokolliert eine Anfrage erst mit der Antwort, und `str(TimeoutError())`
     ist leer.
+
+- **Ein gescheiterter TLS-Aufbau wird nicht mehr wiederholt.** Ein
+  Zertifikat, das nicht akzeptiert wird, oder eine Gegenstelle, die kein TLS
+  spricht, antwortet auf jeden Versuch gleich. `_request_with_retry` schickte
+  den Fehler trotzdem durch die ganze Leiter. Gemessen am 20.12.2026 gegen
+  eine lokale Gegenstelle ohne TLS, mit echten Wartezeiten: 4 Handshakes und
+  11,7 bis 18,8 s je Aufruf (drei Laeufe) — bis zu drei Viertel des
+  Zeitbudgets von 25 s, fuer eine Antwort, die nach dem ersten Handshake
+  feststand. Die Meldung an das Modell sagte schon seit dem vorigen Eintrag,
+  ein sofortiger neuer Versuch aendere nichts; jetzt haelt sich auch der
+  Server daran.
+  - Die Schleife bricht nach dem ersten Versuch ab und loggt `http_gave_up`
+    mit `attempts=1`. Erkannt wird TLS wie in `_handle_error`, ueber
+    `_connect_failure`: ein `ssl.SSLError` in der Kette.
+  - Ein vom Gegenueber abgebrochener Handshake (`ssl.SSLEOFError`) wird
+    weiter wiederholt: Er ist kein TLS-Befund, und mit RST statt FIN kommt
+    dasselbe Ereignis als `ConnectionResetError` an, das niemand von der
+    Wiederholung ausnehmen wuerde.
+  - Bewusst unveraendert: Ein DNS-Ausfall *in* httpx (warmer Pin-Cache) wird
+    weiter wiederholt, anders als der im SSRF-Schutz. Von den drei Gruenden
+    gegen die Wiederholung dort gelten zwei hier nicht: anyio loest ueber
+    `loop.getaddrinfo` in einem Worker-Thread auf, nicht im Event-Loop, und
+    die Aufloesung laeuft innerhalb von `asyncio.timeout`, also im Budget.
 
 ## [2.2.0] - 2026-12-11
 
