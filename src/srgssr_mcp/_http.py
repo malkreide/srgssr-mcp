@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import errno
 import ipaddress
 import random
 import re
@@ -787,6 +788,27 @@ _DNS_FAILURE_MESSAGE = (
     "andere Parameter ändern daran nichts. Später erneut versuchen."
 )
 
+# Through a proxy, this server connects only to the proxy; SRG SSR is the
+# proxy's to dial. So when no connection came about, it is the proxy that was
+# not reached, and the message must not name the source as the one that
+# failed. scripts/classify_live_run.py has no kind for it, as for the proxy's
+# own refusals: the live run talks to SRG SSR directly, without a proxy.
+_PROXY_UNREACHABLE_MESSAGE = (
+    "Fehler: Der Proxy dieses Servers ist von hier aus nicht erreichbar (Proxy "
+    "nicht erreichbar); die Anfrage hat SRG SSR nicht erreicht. An der Anfrage "
+    "liegt es nicht, andere Parameter ändern daran nichts. Später erneut "
+    "versuchen. Details stehen im Server-Log (upstream_connect_failed)."
+)
+
+# connect() errors after which no TCP connection exists, each measured
+# 20.12.2026 through a proxy with a real chain: ECONNREFUSED (nothing listens
+# on the port) and ENETUNREACH (no route; a connect to a multicast address and
+# one in a network namespace with lo down). EHOSTUNREACH belongs to the same
+# family but could not be produced here — every unroutable address in this
+# sandbox answers ECONNREFUSED — so it is not on the list and keeps the
+# general message.
+_NOT_CONNECTED = frozenset({errno.ECONNREFUSED, errno.ENETUNREACH})
+
 
 def _exception_chain(e: BaseException) -> list[BaseException]:
     """``e`` and what it was raised from, outermost first.
@@ -826,6 +848,46 @@ def _connect_failure(e: httpx.ConnectError) -> tuple[str, BaseException]:
         if isinstance(link, ssl.SSLError) and not isinstance(link, ssl.SSLEOFError):
             return "tls", link
     return "connect", chain[-1]
+
+
+def _not_connected(link: BaseException) -> bool:
+    """True if ``link`` says that no TCP connection came about.
+
+    For a name with several addresses, anyio raises from an ExceptionGroup of
+    the single attempts (measured 20.12.2026); then every attempt must have
+    failed that way.
+    """
+    if isinstance(link, BaseExceptionGroup):
+        return all(_not_connected(member) for member in link.exceptions)
+    return isinstance(link, OSError) and link.errno in _NOT_CONNECTED
+
+
+def _via_proxy(e: httpx.RequestError) -> bool:
+    """Whether the shared client sent this request through a proxy.
+
+    Asks the client — the same lookup that routed the request — rather than
+    reading HTTPS_PROXY and NO_PROXY again: httpx read them once, when the
+    client was made, and its NO_PROXY rules are its own. The lookup is private
+    httpx API (``_transport_for_url``, read in httpx 0.29.0). Should it go, or
+    should there be no client or no request, the answer is False: the message
+    from before, and the proxy tests in tests/test_unit.py go red.
+    """
+    client = _http_client
+    try:
+        return client._transport_for_url(e.request.url) is not client._transport
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def _detail(link: BaseException) -> str:
+    """The text of ``link``, for the log; for a group, its members' texts.
+
+    anyio's group says "multiple connection attempts failed (2 sub-exceptions)"
+    and names no address — the one thing an operator needs.
+    """
+    if isinstance(link, BaseExceptionGroup):
+        return "; ".join(_detail(member) for member in link.exceptions)
+    return str(link)
 
 
 def _proxy_status(e: httpx.ProxyError) -> int | None:
@@ -956,7 +1018,21 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # scripts/classify_live_run.py reads the parenthesised cause.
     if isinstance(e, httpx.ConnectError):
         cause, shown = _connect_failure(e)
-        logger.warning("upstream_connect_failed", cause=cause, root_type=type(shown).__name__, detail=str(shown))
+        via_proxy = _via_proxy(e)
+        logger.warning(
+            "upstream_connect_failed",
+            cause=cause,
+            via_proxy=via_proxy,
+            root_type=type(shown).__name__,
+            detail=_detail(shown),
+        )
+        # Through a proxy, a name that did not resolve or a connection that
+        # never came about is the proxy's: this server resolves and dials
+        # nothing else. A TLS failure stays as it is — it may be the proxy's
+        # own handshake or the one with SRG SSR through the tunnel — and so
+        # does a handshake broken off after the proxy opened the tunnel.
+        if via_proxy and (cause == "dns" or (cause == "connect" and _not_connected(shown))):
+            return _PROXY_UNREACHABLE_MESSAGE
         if cause == "dns":
             return _DNS_FAILURE_MESSAGE
         # No "später erneut": a certificate that is not accepted, or a peer

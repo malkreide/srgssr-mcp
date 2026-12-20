@@ -2736,6 +2736,179 @@ async def test_a_proxy_refusal_reaches_the_model_through_a_tool(monkeypatch):
     assert "(Proxy-Antwort 407)" in result.message, result.message
 
 
+# Ein Proxy, der selbst nicht erreichbar ist. Bis zum 20.12.2026 hiess das wie
+# ein Ausfall der Quelle: «Die Verbindung zu SRG SSR kam nicht zustande» bzw.
+# «Der Server von SRG SSR ist von hier aus nicht erreichbar». Gemessen am
+# selben Tag: Die Kette ist dieselbe wie ohne Proxy (ConnectionRefusedError
+# bzw. gaierror), nur die Adresse darin ist die des Proxys. Ob die Anfrage
+# ueber einen Proxy lief, sagt deshalb nicht die Kette, sondern der Client —
+# darum fragen diese Tests den geteilten Client, wie der Server es tut.
+#
+# Gemessen ist auch die Grenze: Durch einen Proxy, der den Tunnel geoeffnet
+# hat, kann der TLS-Aufbau abbrechen (RST: ConnectionResetError, FIN:
+# SSLEOFError). Auch das ist Ursache «connect», aber der Proxy war erreicht.
+
+
+def _two_loopback_addresses(host, port, *args, **kwargs):
+    """DNS answer for a proxy name with two addresses; the connects stay real."""
+    if host in ("proxy.example", b"proxy.example"):
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, port)) for ip in ("127.0.0.1", "127.0.0.2")]
+    raise _socket.gaierror(_socket.EAI_NONAME, "Name or service not known")
+
+
+async def _through_the_shared_client(url: str = "https://api.srgssr.ch/polis-api/v2/votes", **client_kwargs):
+    """A ConnectError from the client `_handle_error` consults; conftest closes it."""
+    _http_mod._http_client = httpx.AsyncClient(timeout=5, **client_kwargs)
+    with _pytest.raises(httpx.ConnectError) as exc:
+        await _http_mod._http_client.get(url)
+    return exc.value
+
+
+def _connect_failures(caplog) -> list[dict]:
+    return [
+        r.msg for r in caplog.records if isinstance(r.msg, dict) and r.msg.get("event") == "upstream_connect_failed"
+    ]
+
+
+@_pytest.mark.parametrize("how", ["refused", "two-addresses-refused", "network-unreachable", "unresolvable"])
+async def test_an_unreachable_proxy_is_not_blamed_on_srgssr(how, monkeypatch, caplog):
+    port = _free_port()
+    if how == "refused":
+        proxy = f"http://127.0.0.1:{port}"
+    elif how == "two-addresses-refused":
+        # anyio then raises from an ExceptionGroup of both refusals (measured).
+        monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _two_loopback_addresses)
+        proxy = f"http://proxy.example:{port}"
+    elif how == "network-unreachable":
+        # Linux refuses a TCP connect to a multicast address with ENETUNREACH,
+        # unprivileged — the same errno as a network without a route (both
+        # measured 20.12.2026, the second in a network namespace with lo down).
+        proxy = f"http://224.0.0.1:{port}"
+    else:
+        # .invalid never resolves (RFC 6761); the resolver is not patched.
+        proxy = "http://proxy.invalid:3128"
+    err = await _through_the_shared_client(proxy=proxy, trust_env=False)
+    msg = _server._handle_error(err)
+    assert "(Proxy nicht erreichbar)" in msg, msg
+    assert "hat SRG SSR nicht erreicht" in msg
+    assert "Später erneut versuchen" in msg
+    for blame in ("Die Verbindung zu SRG SSR kam nicht zustande", "Der Server von SRG SSR"):
+        assert blame not in msg, "the source is blamed for the proxy in front of it"
+    for leak in ("Errno", "127.0.0", "224.0.0", "proxy.invalid", "proxy.example", str(port), "3128", "Connect call"):
+        assert leak not in msg, f"{leak!r} reached the model"
+    assert "attempts" not in msg and "unreachable" not in msg
+    [event] = _connect_failures(caplog)
+    assert event["via_proxy"] is True
+    assert event["cause"] == ("dns" if how == "unresolvable" else "connect")
+    if how == "two-addresses-refused":
+        # anyio's group text names no address; the log has to.
+        assert "127.0.0.1" in event["detail"] and "127.0.0.2" in event["detail"], event["detail"]
+
+
+async def test_a_refused_connection_without_a_proxy_still_names_srgssr(caplog):
+    """The same chain as a refusing proxy — only the client tells them apart."""
+    err = await _through_the_shared_client(url=f"https://127.0.0.1:{_free_port()}/", trust_env=False)
+    msg = _server._handle_error(err)
+    assert "(Verbindungsaufbau fehlgeschlagen)" in msg, msg
+    assert "Proxy" not in msg
+    [event] = _connect_failures(caplog)
+    assert event["via_proxy"] is False
+
+
+@_pytest.mark.parametrize("no_proxy, proxied", [(None, True), ("127.0.0.1", False)], ids=["proxied", "no_proxy"])
+async def test_the_servers_own_client_decides_by_https_proxy_and_no_proxy(no_proxy, proxied, monkeypatch):
+    """The client as the server makes it, from the environment (trust_env)."""
+    for var in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+        monkeypatch.delenv(var.lower(), raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{_free_port()}")
+    if no_proxy:
+        monkeypatch.setenv("NO_PROXY", no_proxy)
+    client = await _http_mod._get_http_client()
+    with _pytest.raises(httpx.ConnectError) as exc:
+        await client.get(f"https://127.0.0.1:{_free_port()}/")
+    msg = _server._handle_error(exc.value)
+    assert ("(Proxy nicht erreichbar)" in msg) is proxied, msg
+    assert ("(Verbindungsaufbau fehlgeschlagen)" in msg) is not proxied, msg
+
+
+@_pytest.mark.parametrize("rst", [True, False], ids=["rst", "fin"])
+async def test_a_tunnel_broken_off_after_the_proxy_answered_is_no_unreachable_proxy(rst, caplog):
+    """The proxy was reached and opened the tunnel; the handshake through it broke off."""
+
+    async def proxy(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        await writer.drain()
+        await reader.read(1)  # the ClientHello, through the tunnel
+        if rst:
+            writer.get_extra_info("socket").setsockopt(_socket.SOL_SOCKET, _socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.close()
+
+    server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+    try:
+        err = await _through_the_shared_client(
+            proxy=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", trust_env=False
+        )
+    finally:
+        server.close()
+    msg = _server._handle_error(err)
+    assert "(Verbindungsaufbau fehlgeschlagen)" in msg, msg
+    assert "(Proxy nicht erreichbar)" not in msg
+    [event] = _connect_failures(caplog)
+    assert event["via_proxy"] is True
+    assert event["root_type"] == ("ConnectionResetError" if rst else "SSLEOFError")
+
+
+async def test_a_proxy_that_speaks_no_tls_keeps_the_tls_message(caplog):
+    """Deliberately unchanged: through a proxy, a TLS failure may be the proxy's
+    own handshake or the one with SRG SSR through the tunnel. The log says
+    which way the request went."""
+    server = await asyncio.start_server(_answers_in_plain_http, "127.0.0.1", 0)
+    try:
+        err = await _through_the_shared_client(
+            proxy=f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}", trust_env=False
+        )
+    finally:
+        server.close()
+    msg = _server._handle_error(err)
+    assert "(TLS-Aufbau fehlgeschlagen)" in msg, msg
+    assert "(Proxy nicht erreichbar)" not in msg
+    [event] = _connect_failures(caplog)
+    assert event["via_proxy"] is True
+
+
+async def test_an_unreachable_proxy_reaches_the_model_through_a_tool():
+    from srgssr_mcp.tools.polis import _clear_reference_cache
+
+    _clear_reference_cache()
+    _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ip": "63.178.6.210", "resolved_at": time.monotonic()}
+    _http_mod._http_client = httpx.AsyncClient(proxy=f"http://127.0.0.1:{_free_port()}", trust_env=False)
+    result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
+    assert isinstance(result, ToolErrorResponse)
+    assert result.error_type == "ConnectError"
+    assert "(Proxy nicht erreichbar)" in result.message, result.message
+
+
+async def test_without_httpxs_routing_lookup_the_message_falls_back(monkeypatch):
+    """`_transport_for_url` is private httpx API. Should it go, the handler
+    must not fail — it says what it said before, and the tests above go red."""
+    err = await _through_the_shared_client(proxy=f"http://127.0.0.1:{_free_port()}", trust_env=False)
+    monkeypatch.delattr(httpx.AsyncClient, "_transport_for_url")
+    msg = _server._handle_error(err)
+    assert "(Verbindungsaufbau fehlgeschlagen)" in msg, msg
+
+
+async def test_a_connect_error_without_a_request_does_not_break_the_handler():
+    """httpx attaches the request to every error it raises; one made elsewhere
+    has none, and asking for it raises RuntimeError."""
+    _http_mod._http_client = httpx.AsyncClient(proxy=f"http://127.0.0.1:{_free_port()}", trust_env=False)
+    err = httpx.ConnectError("All connection attempts failed")
+    err.__context__ = ConnectionRefusedError(111, "Connection refused")
+    msg = _server._handle_error(err)
+    assert "(Verbindungsaufbau fehlgeschlagen)" in msg, msg
+
+
 # Die Gegenstelle legt mitten im Austausch auf. Gemessen am 20.12.2026, an der
 # Quelle vor der Antwort, mitten im Rumpf und am Proxy beim CONNECT (die ersten
 # beiden auch ueber TLS): Mit FIN kommt `RemoteProtocolError`, mit RST
