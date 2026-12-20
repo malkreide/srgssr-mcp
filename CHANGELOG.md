@@ -227,11 +227,20 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     Antwort» bzw. «Antwort unvollstaendig» statt «ohne HTTP-Status», mit
     «ueber das Schema sagt dieser Lauf nichts». Anders als beim Proxy kann
     das im Live-Lauf vorkommen: Der spricht direkt mit SRG SSR.
-  - Offen: `httpx.WriteError`, das Auflegen waehrend die Anfrage noch
-    hinausgeht, faellt weiter auf «Unerwarteter Fehler» — nicht gemessen,
-    deshalb nicht abgebildet. Und eine Antwort, die kein HTTP ist, wird
-    wiederholt, obwohl sie wohl beim naechsten Mal gleich aussieht; vom
-    Abbruch unterscheiden liesse sie sich nur am Text von h11.
+  - Auch das Auflegen, waehrend die Anfrage noch hinausgeht, bekommt diese
+    Meldung. Hier stand zuerst, es komme als `httpx.WriteError` und falle auf
+    «Unerwarteter Fehler» — aus dem Typnamen geschlossen, nicht gemessen.
+    Gemessen am 20.12.2026: In httpcore scheitert das Schreiben tatsaechlich
+    mit `WriteError`, aber httpcore 1.0.9 verschluckt ihn ueber HTTP/1.1 und
+    liest weiter; bei httpx kommt `ReadError` an, darunter
+    `ConnectionResetError` oder `BrokenPipeError`. Ein Rumpf in einem Stueck
+    loest nicht einmal den `WriteError` aus: anyio legt ihn auf asyncio in den
+    Transportpuffer, erst das Lesen meldet den Abbruch (gemessen mit 16 MB).
+    `httpx.WriteError` bleibt deshalb unabgebildet; ein Test haelt die Kette
+    fest und faellt, sobald er doch ankommt.
+  - Offen: Eine Antwort, die kein HTTP ist, wird wiederholt, obwohl sie wohl
+    beim naechsten Mal gleich aussieht; vom Abbruch unterscheiden liesse sie
+    sich nur am Text von h11.
 
 ### Geändert
 
