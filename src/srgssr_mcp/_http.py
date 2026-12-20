@@ -970,8 +970,8 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
         )
     # The connection was up, and then no complete answer came: the peer hung
     # up mid-exchange, or what arrived was no HTTP. Measured 20.12.2026 at
-    # the source before the response, mid-body and at a proxy on the CONNECT,
-    # over plain text and TLS alike: the same hang-up is RemoteProtocolError
+    # the source before the response, mid-body and at a proxy on the CONNECT
+    # (the first two over TLS as well): the same hang-up is RemoteProtocolError
     # with FIN and ReadError with RST (ConnectionResetError at the root). Both
     # or neither — one message. Until then both fell through to "Unerwarteter
     # Fehler". Who hung up, SRG SSR or something in between, the error does

@@ -195,9 +195,9 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
   Modell «Unerwarteter Fehler. Details siehe Server-Log (Typ:
   RemoteProtocolError).» — oder «(Typ: ReadError)», je nachdem, wie die
   Gegenseite aufgelegt hatte. Kein gemessener Vorfall: gemessen am
-  20.12.2026 mit lokalen Gegenstellen, an der Quelle vor der Antwort, mitten
-  im Rumpf (`Content-Length` und chunked) und am Proxy beim `CONNECT`, ueber
-  Klartext und ueber TLS.
+  20.12.2026 mit lokalen Gegenstellen, im Klartext an der Quelle vor der
+  Antwort, mitten im Rumpf (`Content-Length` und chunked) und am Proxy beim
+  `CONNECT`; ueber TLS vor der Antwort und mitten im Rumpf (`Content-Length`).
   - **Dasselbe Ereignis, zwei Typen.** Legt die Gegenseite mit FIN auf,
     meldet httpx `RemoteProtocolError` («Server disconnected without sending
     a response.», «peer closed connection without sending complete message
