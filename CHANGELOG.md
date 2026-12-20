@@ -151,7 +151,44 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     den TLS-Wiederholungen unter «Geändert». Offen bleibt ein
     `httpx.ProxyError` — ein Proxy, der den Tunnel verweigert, am 20.12.2026
     hinter dem Agent-Proxy gemessen —, der weiter auf «Unerwarteter Fehler»
-    faellt.
+    fiel; behoben im naechsten Eintrag.
+
+- **Ein Proxy, der den Tunnel nicht aufbaut, heisst nicht mehr «Unerwarteter
+  Fehler».** Der Client folgt `HTTPS_PROXY`, in einem Firmennetz also dem
+  Firmenproxy. Verlangte der eine Anmeldung oder liess `api.srgssr.ch` nicht
+  durch, bekam das Modell «Unerwarteter Fehler. Details siehe Server-Log
+  (Typ: ProxyError).» — und der Server fragte viermal nach. Kein gemessener
+  Vorfall: gemessen am 20.12.2026 mit einem lokalen Proxy, der `CONNECT` mit
+  407, 403, 429 oder 502 beantwortet, und hinter dem Agent-Proxy dieser
+  Umgebung, der einen unaufloesbaren Namen mit `ProxyError('502 Bad
+  Gateway')` beantwortet.
+  - httpx traegt die Antwort des Proxys nur als Text «<Status> <Reason>»
+    (httpcore 1.0.9 formatiert `"%d %s"`); `_proxy_status` liest den Status
+    daraus. Das Modell bekommt den Status, nie den Reason-Text des Proxys:
+    Der steht im Log (`upstream_proxy_failed`).
+  - 407 → «Konfigurationsfehler: Der Proxy dieses Servers verlangt eine
+    Anmeldung (Proxy-Antwort 407); die Anfrage hat SRG SSR nicht erreicht.
+    …», ohne Wiederholungsrat. Andere 4xx ausser 429 → «… hat die
+    Verbindung zu SRG SSR abgelehnt (Proxy-Antwort 403) …», ebenso. 5xx und
+    429 → «Fehler: Der Proxy dieses Servers hat keine Verbindung zu SRG SSR
+    aufgebaut (Proxy-Antwort 502) … Später erneut versuchen.»
+  - Bewusst nie «Fehler 502»: `scripts/classify_live_run.py` liest «Fehler
+    NNN» als Status von SRG SSR und schriebe «Quelle nicht erreichbar» — die
+    Quelle beschuldigt fuer eine Antwort des Proxys davor. Eine eigene Art
+    bekommt der Klassifizierer nicht: Der Live-Lauf laeuft auf
+    `ubuntu-latest` ohne Proxy.
+  - Nicht wiederholt wird ein 4xx des Proxys ausser 429, nach derselben
+    Regel wie ein 4xx der Quelle. Vorher gemessen, mit echten Wartezeiten:
+    4 CONNECTs und 10,8 bis 19,3 s je Aufruf fuer 407 und 403. Die Meldung
+    sagt, ein sofortiger neuer Versuch aendere nichts, und der Server haelt
+    sich vom ersten Tag an daran — beim TLS holte das erst der Eintrag unter
+    «Geändert» nach.
+  - Offen: Ein Proxy, der ohne Antwort auflegt, kommt als
+    `RemoteProtocolError` und faellt weiter auf «Unerwarteter Fehler». Ein
+    nicht erreichbarer Proxy kommt als `ConnectError` mit der Adresse des
+    Proxys und heisst «Die Verbindung zu SRG SSR kam nicht zustande» —
+    ungenau, das Log nennt die angewaehlte Adresse. Beides gemessen am
+    20.12.2026.
 
 ### Geändert
 

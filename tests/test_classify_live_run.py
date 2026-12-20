@@ -373,6 +373,22 @@ class FailureDetailTest(unittest.TestCase):
         self.assertIn("test_c (ohne HTTP-Status)", reason)
         self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
 
+    def test_ein_502_des_proxys_ist_kein_502_der_quelle(self):
+        """Der Live-Lauf hat keinen Proxy (ubuntu-latest), eine eigene Art gibt es deshalb nicht.
+
+        Was nicht passieren darf: die Proxy-Antwort als Status von SRG SSR
+        lesen. «Quelle nicht erreichbar (HTTP 502)» beschuldigte die Quelle
+        fuer etwas, das der Proxy davor gemeldet hat.
+        """
+        import httpx
+
+        from srgssr_mcp._http import _handle_error
+
+        message = f"AssertionError: ProxyError: {_handle_error(httpx.ProxyError('502 Bad Gateway'))}"
+        _, reason = self._state(cases(("test_a", message)))
+        self.assertNotIn("HTTP 502", reason)
+        self.assertNotIn("Quelle nicht erreichbar", reason)
+
     def test_der_status_der_antwort_ohne_json_wird_gelesen(self):
         _, reason = self._state(cases(("test_a", non_json_message(204))))
         self.assertIn("test_a (HTTP 204, Antwort kein JSON)", reason)
