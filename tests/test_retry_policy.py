@@ -4,6 +4,7 @@ Four questions this file answers: what is retried, how fast, how long, and
 whether the ceilings the constants claim are ceilings the code holds.
 """
 
+import asyncio
 import socket
 import time
 
@@ -113,6 +114,72 @@ async def test_a_dns_failure_is_not_retried(monkeypatch):
     with pytest.raises(h.NameResolutionError):
         await h._api_get(URL)
     assert len(lookups) == 1
+
+
+# A TLS failure gives the same answer to every attempt. Measured 20.12.2026
+# against a local peer that speaks no TLS, with real waits: 4 connections and
+# 11.7 to 18.8 s per call (three runs) — up to three quarters of the budget,
+# for an answer that was certain after the first handshake. Real peers here,
+# not a mocked ConnectError: whether a failure is TLS is read from the chain
+# httpx builds, and only httpx can build it.
+
+
+class _Peer:
+    """A local TCP peer that counts the connections it is offered."""
+
+    def __init__(self, reply: bytes | None):
+        self.reply = reply  # None: hang up after the ClientHello
+        self.connections = 0
+
+    async def __call__(self, reader, writer):
+        self.connections += 1
+        await reader.read(1)
+        if self.reply is not None:
+            writer.write(self.reply)
+            await writer.drain()
+            await reader.read()  # stay open until the client gives up
+        writer.close()
+
+    async def url_of(self, server) -> str:
+        return f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+
+
+async def _connections_for(reply: bytes | None) -> tuple[int, str]:
+    peer = _Peer(reply)
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    url = await peer.url_of(server)
+    h._http_client = httpx.AsyncClient(trust_env=False)  # conftest closes it
+    try:
+        with pytest.raises(httpx.ConnectError):
+            await h._request_with_retry("GET", url)
+    finally:
+        server.close()
+    return peer.connections, url
+
+
+async def test_a_tls_failure_is_not_retried():
+    """A peer that answers the ClientHello in plain HTTP: `ssl.SSLError`, every time."""
+    connections, _ = await _connections_for(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+    assert connections == 1
+
+
+async def test_a_handshake_broken_off_is_still_retried():
+    """`SSLEOFError` is an `SSLError`, but the peer only hung up — that may pass.
+
+    With RST instead of FIN the same event is a `ConnectionResetError`, which
+    nobody would think of not retrying.
+    """
+    connections, _ = await _connections_for(None)
+    assert connections == RETRY_ATTEMPTS
+
+
+async def test_a_tls_failure_says_where_it_stopped(caplog):
+    """No response came, so it is a give-up — after one attempt, not four."""
+    _, url = await _connections_for(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+    [event] = _gave_up(caplog)
+    assert event["url"] == url
+    assert event["attempts"] == 1
+    assert event["exc_type"] == "ConnectError"
 
 
 # --- How fast ---------------------------------------------------------------

@@ -420,9 +420,19 @@ async def _request_with_retry(
     a new connection is opened, the resolver fails there. httpx raises
     :class:`httpx.ConnectError`, and that is retried like any network error.
     The caller sees the same message either way (:func:`_handle_error`); only
-    the retry differs. The same goes for a TLS failure, which is retried here
-    although it does not pass by itself — a finding of 20.12.2026, left for a
-    change of its own.
+    the retry differs, and on purpose: two of the three reasons above do not
+    hold there. anyio resolves through ``loop.getaddrinfo``, in a worker
+    thread rather than on the loop (anyio 4.15.1, read 20.12.2026), and the
+    lookup runs inside :func:`asyncio.timeout`, so inside the budget.
+
+    A TLS failure is not retried (20.12.2026): a certificate that is not
+    accepted, or a peer that speaks no TLS, gives the same answer to every
+    attempt. Measured against a local peer that speaks no TLS, with real
+    waits, the ladder cost 4 handshakes and 11.7 to 18.8 s per call. The
+    loop stops after the first and logs ``http_gave_up`` with
+    ``attempts=1``. A handshake the peer broke off (``SSLEOFError``) is no
+    TLS verdict and stays retried, like the ``ConnectionResetError`` that the
+    same event becomes with RST instead of FIN.
 
     ``deadline`` is a :func:`time.monotonic` timestamp shared with the caller,
     so a token refresh and the request it authorises spend one budget between
@@ -481,6 +491,14 @@ async def _request_with_retry(
                 raise
         except httpx.RequestError as e:
             last_exc = e
+            # A certificate that is not accepted, or a peer that speaks no
+            # TLS, answers every attempt the same way. Until 20.12.2026 this
+            # went round the ladder: 4 handshakes and 11.7 to 18.8 s of waits
+            # (measured), for an answer that was certain after the first.
+            # `_connect_failure` leaves out a handshake the peer broke off —
+            # that one may pass, and stays retried.
+            if isinstance(e, httpx.ConnectError) and _connect_failure(e)[0] == "tls":
+                break
 
     # Giving up names the request, how many times it went out and how long it
     # took. From 14.12.2026 on, every video call hung for the whole budget,
@@ -872,9 +890,8 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
         if cause == "dns":
             return _DNS_FAILURE_MESSAGE
         # No "später erneut": a certificate that is not accepted, or a peer
-        # that speaks no TLS, is still so a moment later — and the retry loop
-        # has already tried again (see _request_with_retry: it does not tell
-        # TLS apart from other connect errors).
+        # that speaks no TLS, is still so a moment later. _request_with_retry
+        # does not retry it either, for the same reason.
         if cause == "tls":
             return (
                 "Fehler: Die Verbindung zu SRG SSR kam nicht zustande (TLS-Aufbau "
