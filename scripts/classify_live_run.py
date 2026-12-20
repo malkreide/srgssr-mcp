@@ -148,13 +148,20 @@ _TLS = re.compile(r"\(TLS-Aufbau fehlgeschlagen\)")
 NOT_SENT = (DNS, CONNECT, TLS)
 
 # Die Verbindung stand, dann kam keine vollstaendige Antwort: aufgelegt mitten
-# im Austausch, oder was ankam, war kein HTTP. Bis zum 20.12.2026 hiess das
+# im Austausch. Bis zum 20.12.2026 hiess das
 # «Unerwarteter Fehler … (Typ: RemoteProtocolError)» bzw. «ReadError» und waere
 # hier «ohne HTTP-Status» geworden. Bewusst nicht unter NOT_SENT: Die Anfrage
 # kann hinausgegangen sein. Und nicht «Quelle nicht erreichbar»: Wer aufgelegt
 # hat, SRG SSR oder etwas dazwischen, sieht der Lauf nicht.
 INCOMPLETE = "Antwort unvollstaendig"
 _INCOMPLETE = re.compile(r"\(Antwort unvollständig\)")
+
+# Es kam etwas zurueck, aber kein HTTP, das sich lesen laesst. Bis zum
+# 20.12.2026 lief das unter INCOMPLETE mit. Auch hier sagt der Lauf nichts
+# ueber das Schema, und nicht, wer es geschickt hat; die Anfrage ist aber
+# hinausgegangen, also nicht unter NOT_SENT.
+NOT_HTTP = "Antwort kein HTTP"
+_NOT_HTTP = re.compile(r"\(Antwort kein HTTP\)")
 
 
 Kind = int | str | tuple[str, int] | None
@@ -164,7 +171,7 @@ def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, Kind]]:
     """(Testname, Art) je gefallenem Testfall.
 
     Die Art ist ein HTTP-Status, `TIMEOUT`, `DNS`, `CONNECT`, `TLS`,
-    `INCOMPLETE`, `(NON_JSON, Status)` oder None.
+    `INCOMPLETE`, `NOT_HTTP`, `(NON_JSON, Status)` oder None.
 
     Gelesen wird nur das `message`-Attribut, nicht der Traceback: Dort steht
     auch der Quelltext des Tests, und ein Kommentar mit «Fehler 404» darin
@@ -192,6 +199,8 @@ def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, Kind]]:
                         kind = TLS
                     elif _INCOMPLETE.search(message):
                         kind = INCOMPLETE
+                    elif _NOT_HTTP.search(message):
+                        kind = NOT_HTTP
                     else:
                         kind = None
                     cases.append((case.get("name") or "?", kind))
@@ -202,15 +211,17 @@ def _failed_cases(suites: list[ET.Element]) -> list[tuple[str, Kind]]:
 def _describe_failures(cases: list[tuple[str, Kind]]) -> str:
     """Was gefallen ist, in einer Zeile — mit der Frage, ob die Quelle antwortete."""
     kinds = {kind for _, kind in cases}
-    if kinds <= UNREACHABLE | {TIMEOUT, INCOMPLETE, *NOT_SENT}:
+    if kinds <= UNREACHABLE | {TIMEOUT, INCOMPLETE, NOT_HTTP, *NOT_SENT}:
         parts = []
-        codes = sorted(k for k in kinds if k not in (TIMEOUT, INCOMPLETE, *NOT_SENT))
+        codes = sorted(k for k in kinds if k not in (TIMEOUT, INCOMPLETE, NOT_HTTP, *NOT_SENT))
         if codes:
             parts.append(f"Quelle nicht erreichbar (HTTP {'/'.join(str(c) for c in codes)})")
         if TIMEOUT in kinds:
             parts.append("keine Antwort im Zeitbudget (Timeout)")
         if INCOMPLETE in kinds:
             parts.append("keine vollstaendige Antwort")
+        if NOT_HTTP in kinds:
+            parts.append("keine Antwort in HTTP")
         parts.extend(f"keine Anfrage gesendet ({k} fehlgeschlagen)" for k in NOT_SENT if k in kinds)
         names = ", ".join(name for name, _ in cases)
         return f" — {' bzw. '.join(parts)}, ueber das Schema sagt dieser Lauf nichts: {names}"
@@ -226,6 +237,8 @@ def _describe_failures(cases: list[tuple[str, Kind]]) -> str:
             return f"{kind} fehlgeschlagen, keine Anfrage gesendet"
         if kind == INCOMPLETE:
             return INCOMPLETE
+        if kind == NOT_HTTP:
+            return NOT_HTTP
         if kind in UNREACHABLE:
             return f"HTTP {kind}, Quelle nicht erreichbar"
         return f"HTTP {kind}"

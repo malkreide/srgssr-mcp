@@ -441,6 +441,14 @@ async def _request_with_retry(
     CONNECTs and 10.8 to 19.3 s per call. A 5xx from the proxy says it did
     not get through, and stays retried.
 
+    An answer that is no HTTP h11 can read is not retried (20.12.2026):
+    garbage, an HTTP/2 frame from a server that ignores ALPN, a broken
+    header. Measured against a local peer with real waits, the ladder cost 4
+    connections and 10.2 to 20.2 s per call. Unlike a rejected certificate
+    this is likely rather than certain — a pool with one broken backend could
+    answer the next connection properly — and the trade is made knowingly. A
+    hang-up, a body cut short included, stays retried (:func:`_not_http`).
+
     ``deadline`` is a :func:`time.monotonic` timestamp shared with the caller,
     so a token refresh and the request it authorises spend one budget between
     them rather than one each.
@@ -511,6 +519,12 @@ async def _request_with_retry(
             # CONNECTs and 10.8 to 19.3 s of waits (measured), for an answer
             # certain after the first.
             if isinstance(e, httpx.ProxyError) and _proxy_refuses(_proxy_status(e)):
+                break
+            # What came back was no HTTP h11 can read, and it will most likely
+            # look the same next time. Until 20.12.2026: 4 connections and 10.2
+            # to 20.2 s of waits (measured). A body cut short is a hang-up, not
+            # this, and stays retried — `_not_http` knows the difference.
+            if isinstance(e, httpx.RemoteProtocolError) and _not_http(e):
                 break
 
     # Giving up names the request, how many times it went out and how long it
@@ -834,6 +848,29 @@ def _proxy_refuses(status: int | None) -> bool:
     return status is not None and 400 <= status < 500 and status != 429
 
 
+# What h11 says when what arrived is no HTTP it can read — as opposed to a
+# connection that ended early, which h11 calls "peer closed connection …" and
+# httpcore "Server disconnected …". Each text measured 20.12.2026 against
+# h11 0.16.0 with a real chain (tests/test_unit.py, _NOT_HTTP_ANSWERS). A
+# list of what is known rather than "every h11 text but the hang-ups": a text
+# a later h11 adds is not on it and stays a hang-up — retried, as before —
+# instead of turning a hang-up into a refusal.
+_NOT_HTTP = re.compile(
+    r"illegal |malformed |no response line|continuation line|Receive buffer too long"
+    r"|bad Content-Length|conflicting Content-Length"
+    r"|Only Transfer-Encoding|multiple Transfer-Encoding"
+)
+
+
+def _not_http(e: BaseException) -> bool:
+    """True if h11 rejected what arrived as HTTP; False for a hang-up.
+
+    Read off the text of the innermost exception. h11 is no declared
+    dependency of this server, so its exception class is not imported.
+    """
+    return _NOT_HTTP.match(str(_exception_chain(e)[-1])) is not None
+
+
 def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # The status, never the parser text; the body is in the log under
     # `upstream_non_json`. "HTTP 200" rather than "Fehler 200": a 200 is not
@@ -968,8 +1005,23 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
             "die Anfrage hat SRG SSR nicht erreicht. An der Anfrage liegt es nicht, andere "
             "Parameter ändern daran nichts. Später erneut versuchen."
         )
+    # Something came back, and h11 could not read it as HTTP: garbage, an
+    # HTTP/2 frame from a server that ignores ALPN, a broken header. Until
+    # 20.12.2026 this was "Antwort unvollständig … Später erneut versuchen"
+    # and went round the retry ladder; it will most likely look the same
+    # next time, so neither happens now. Who sent it, SRG SSR or something
+    # in between, the error does not say. The h11 text goes to the log.
+    # scripts/classify_live_run.py reads "(Antwort kein HTTP)".
+    if isinstance(e, httpx.RemoteProtocolError) and _not_http(e):
+        logger.warning("upstream_response_not_http", detail=str(_exception_chain(e)[-1])[:200])
+        return (
+            "Fehler: Auf die Anfrage an SRG SSR kam etwas zurück, das sich nicht als HTTP "
+            "lesen lässt (Antwort kein HTTP). Wer es geschickt hat, SRG SSR oder ein "
+            "Netzelement dazwischen, ist von hier aus nicht zu sehen. Ein sofortiger neuer "
+            "Versuch ändert daran voraussichtlich nichts."
+        )
     # The connection was up, and then no complete answer came: the peer hung
-    # up mid-exchange, or what arrived was no HTTP. Measured 20.12.2026 at
+    # up mid-exchange. Measured 20.12.2026 at
     # the source before the response, mid-body and at a proxy on the CONNECT
     # (the first two over TLS as well): the same hang-up is RemoteProtocolError
     # with FIN and ReadError with RST (ConnectionResetError at the root). Both
@@ -990,10 +1042,10 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
         )
         return (
             "Fehler: Auf die Anfrage an SRG SSR kam keine vollständige Antwort "
-            "(Antwort unvollständig) — die Verbindung endete mitten im Austausch, oder was "
-            "ankam, war kein lesbares HTTP. Wer aufgelegt hat, SRG SSR oder ein Netzelement "
-            "dazwischen, ist von hier aus nicht zu sehen. An der Anfrage liegt es nicht, andere "
-            "Parameter ändern daran nichts. Später erneut versuchen."
+            "(Antwort unvollständig) — die Verbindung endete mitten im Austausch. Wer "
+            "aufgelegt hat, SRG SSR oder ein Netzelement dazwischen, ist von hier aus nicht "
+            "zu sehen. An der Anfrage liegt es nicht, andere Parameter ändern daran nichts. "
+            "Später erneut versuchen."
         )
     # Defense-in-Depth (OBS-002): never include str(e) in the user-facing
     # message — internals like resolved hostnames or socket details would

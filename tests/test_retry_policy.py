@@ -239,17 +239,27 @@ async def test_a_proxy_refusal_says_where_it_stopped(caplog):
 # next — and nothing in it argues for an exception to the rule for transport
 # errors. Unlike the two exits above, this is the default, pinned down so a
 # future exit list does not take it along. FIN and RST: the same event comes
-# as RemoteProtocolError and as ReadError (measured).
+# as RemoteProtocolError and as ReadError (measured). A body cut short is the
+# case the exit below must not take along: its root comes from h11 too
+# ("peer closed connection …"), like the texts of an answer that is no HTTP.
 
 
-@pytest.mark.parametrize("rst", [False, True], ids=["fin", "rst"])
-async def test_a_hang_up_is_retried(rst):
+@pytest.mark.parametrize(
+    "send, rst",
+    [(b"", False), (b"", True), (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}", False)],
+    ids=["fin", "rst", "mid-body-fin"],
+)
+async def test_a_hang_up_is_retried(send, rst):
     connections = []
 
     async def peer(reader, writer):
         connections.append(1)
         await reader.readuntil(b"\r\n\r\n")
         if len(connections) == 1:
+            if send:
+                writer.write(send)
+                await writer.drain()
+                await asyncio.sleep(0.05)
             if rst:  # linger on, timeout 0: close sends RST instead of FIN
                 writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             writer.close()
@@ -266,6 +276,43 @@ async def test_a_hang_up_is_retried(rst):
         server.close()
     assert resp.status_code == 200
     assert len(connections) == 2
+
+
+# An answer that is no HTTP h11 can read is not retried (20.12.2026): it will
+# most likely look the same next time. Measured with real waits against a
+# local peer, the ladder cost 4 connections and 10.2 to 20.2 s per call. Not
+# a certainty like a rejected certificate — a pool with one broken backend
+# could answer the next connection properly — and that is the trade made
+# here. The same three texts as the hang-up test's neighbours in test_unit.
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [b"GARBAGE\r\n\r\n", b"\x00\x00\x00\x04\x00\x00\x00\x00\x00", b"HTTP/1.1 200 OK\r\nkein doppelpunkt\r\n\r\n"],
+    ids=["status-line", "http2-frame", "header-line"],
+)
+async def test_an_answer_that_is_no_http_is_not_retried(reply, caplog):
+    connections = []
+
+    async def peer(reader, writer):
+        connections.append(1)
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(reply)
+        await writer.drain()
+        await asyncio.sleep(0.05)
+        writer.close()
+
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    h._http_client = httpx.AsyncClient(trust_env=False)  # conftest closes it
+    try:
+        with pytest.raises(httpx.RemoteProtocolError):
+            await h._request_with_retry("GET", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/")
+    finally:
+        server.close()
+    assert len(connections) == 1
+    [event] = _gave_up(caplog)
+    assert event["attempts"] == 1
+    assert event["exc_type"] == "RemoteProtocolError"
 
 
 # --- How fast ---------------------------------------------------------------

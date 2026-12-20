@@ -2740,8 +2740,8 @@ async def test_a_proxy_refusal_reaches_the_model_through_a_tool(monkeypatch):
 # Quelle vor der Antwort, mitten im Rumpf und am Proxy beim CONNECT (die ersten
 # beiden auch ueber TLS): Mit FIN kommt `RemoteProtocolError`, mit RST
 # `ReadError` (darunter `ConnectionResetError`). Dasselbe Ereignis, zwei Typen
-# — beide oder keiner. Kein HTTP in der Antwort ist `RemoteProtocolError` in
-# beiden Faellen. Bis dahin hiess alles «Unerwarteter Fehler».
+# — beide oder keiner. Bis dahin hiess alles «Unerwarteter Fehler». Eine
+# Antwort, die kein HTTP ist, steht weiter unten: Sie ist kein Abbruch.
 
 _HANG_UPS = {
     # id: (what the peer sends before hanging up, RST?, via proxy?, type, root text in the log)
@@ -2761,7 +2761,6 @@ _HANG_UPS = {
         httpx.ReadError,
         "Connection reset by peer",
     ),
-    "not-http": (b"GARBAGE\r\n\r\n", False, False, httpx.RemoteProtocolError, "illegal status line"),
     "proxy-fin": (b"", False, True, httpx.RemoteProtocolError, "Server disconnected"),
     "proxy-rst": (b"", True, True, httpx.ReadError, "Connection reset by peer"),
 }
@@ -2783,6 +2782,10 @@ def _hanging_up(send: bytes, rst: bool):
 
 async def _real_hang_up(case: str) -> Exception:
     send, rst, via_proxy, expected_type, _ = _HANG_UPS[case]
+    return await _real_exchange(send, rst, via_proxy, expected_type)
+
+
+async def _real_exchange(send: bytes, rst: bool, via_proxy: bool, expected_type: type) -> Exception:
     server = await asyncio.start_server(_hanging_up(send, rst), "127.0.0.1", 0)
     address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
     if via_proxy:
@@ -2810,8 +2813,6 @@ async def test_a_hang_up_is_named_whoever_hung_up_and_however(case, caplog):
     for leak in (
         "Server disconnected",
         "peer closed",
-        "illegal",
-        "GARBAGE",
         "Errno",
         "reset",
         "127.0.0.1",
@@ -2894,6 +2895,107 @@ async def test_a_hang_up_while_sending_arrives_as_a_read_error(caplog):
     assert "(Antwort unvollständig)" in msg, msg
     assert "Unerwarteter Fehler" not in msg
     assert "upstream_response_incomplete" in caplog.text
+
+
+# Und wenn etwas ankommt, das kein HTTP ist? Gemessen am 20.12.2026 gegen
+# h11 0.16.0: Was h11 nicht als HTTP lesen kann, meldet es mit eigenen Texten
+# («illegal status line», «bad Content-Length», …), anders als einen Abbruch
+# («Server disconnected …» von httpcore, «peer closed connection …» von h11).
+# Eine solche Antwort sieht beim naechsten Versuch voraussichtlich gleich aus;
+# bis dahin kostete sie 4 Verbindungen und 10,2 bis 20,2 s (gemessen), und die
+# Meldung riet zum erneuten Versuch. Jede Zeile ist eine echte Kette, und
+# `_NOT_HTTP` in `_http.py` kennt genau diese Texte: Ein Text, den h11 spaeter
+# dazunimmt, faellt auf den Abbruch zurueck — wiederholt, wie zuvor.
+
+_H2_SETTINGS = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"  # what an HTTP/2-only server sends first
+
+_NOT_HTTP_ANSWERS = {
+    # id: (what the peer sends, via proxy?, h11's text in the log)
+    "status-line": (b"GARBAGE\r\n\r\n", False, "illegal status line"),
+    "http2-frame": (_H2_SETTINGS, False, "illegal request line"),
+    "no-status-line": (b"\r\n\r\n", False, "no response line received"),
+    "header-line": (b"HTTP/1.1 200 OK\r\nkein doppelpunkt\r\n\r\n", False, "illegal header line"),
+    "continuation-line": (b"HTTP/1.1 200 OK\r\n continued\r\n\r\n", False, "continuation line at start of headers"),
+    "header-too-long": (
+        b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 200_000 + b"\r\n\r\n",
+        False,
+        "Receive buffer too long",
+    ),
+    "content-length-bad": (b"HTTP/1.1 200 OK\r\nContent-Length: zwei\r\n\r\n{}", False, "bad Content-Length"),
+    "content-length-twice": (
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}",
+        False,
+        "conflicting Content-Length headers",
+    ),
+    "transfer-encoding-gzip": (
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+        False,
+        "Only Transfer-Encoding: chunked is supported",
+    ),
+    "transfer-encoding-twice": (
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
+        False,
+        "multiple Transfer-Encoding headers",
+    ),
+    "chunk-header": (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", False, "illegal chunk header"),
+    "chunk-footer": (
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX",
+        False,
+        "malformed chunk footer",
+    ),
+    "proxy": (b"GARBAGE\r\n\r\n", True, "illegal status line"),
+}
+
+
+@_pytest.mark.parametrize("case", list(_NOT_HTTP_ANSWERS))
+async def test_an_answer_that_is_no_http_is_named_not_called_a_hang_up(case, caplog):
+    send, via_proxy, text = _NOT_HTTP_ANSWERS[case]
+    msg = _server._handle_error(await _real_exchange(send, False, via_proxy, httpx.RemoteProtocolError))
+    assert "(Antwort kein HTTP)" in msg, msg
+    assert "voraussichtlich nichts" in msg
+    assert "Später erneut" not in msg, "the server does not retry it either"
+    assert "(Antwort unvollständig)" not in msg
+    for leak in (
+        "illegal",
+        "bytearray",
+        "Content-Length",
+        "Transfer-Encoding",
+        "chunk",
+        "GARBAGE",
+        "Receive buffer",
+        "127.0.0.1",
+        "Unerwarteter Fehler",
+    ):
+        assert leak not in msg, f"{leak!r} reached the model"
+    assert text not in msg, "h11's text reached the model"
+    assert "upstream_response_not_http" in caplog.text
+    assert text in caplog.text
+
+
+async def test_a_proxy_answering_no_http_reaches_the_model_through_a_tool_once():
+    from srgssr_mcp.tools.polis import _clear_reference_cache
+
+    connections = []
+    answer = _hanging_up(b"GARBAGE\r\n\r\n", False)
+
+    async def peer(reader, writer):
+        connections.append(1)
+        await answer(reader, writer)
+
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    try:
+        _clear_reference_cache()
+        _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ip": "63.178.6.210", "resolved_at": time.monotonic()}
+        _http_mod._http_client = httpx.AsyncClient(
+            proxy=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", trust_env=False
+        )
+        result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
+    finally:
+        server.close()
+    assert isinstance(result, ToolErrorResponse)
+    assert result.error_type == "RemoteProtocolError"
+    assert "(Antwort kein HTTP)" in result.message, result.message
+    assert len(connections) == 1, "an answer that is no HTTP went out more than once"
 
 
 def test_validate_url_safe_rejects_when_any_resolved_ip_is_blocked(monkeypatch):
