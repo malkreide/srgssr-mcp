@@ -973,7 +973,9 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # the source before the response, mid-body and at a proxy on the CONNECT
     # (the first two over TLS as well): the same hang-up is RemoteProtocolError
     # with FIN and ReadError with RST (ConnectionResetError at the root). Both
-    # or neither — one message. Until then both fell through to "Unerwarteter
+    # or neither — one message. A hang-up while the request is still being
+    # sent lands here too, as ReadError: httpcore swallows the failed write
+    # and reads on (measured). Until then both fell through to "Unerwarteter
     # Fehler". Who hung up, SRG SSR or something in between, the error does
     # not say, so the message does not either. The request may have gone out,
     # so no "keine Anfrage gesendet". scripts/classify_live_run.py reads
@@ -1006,8 +1008,10 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # ConnectError("[Errno -2] Name or service not known"); it now has its
     # own branch above, as do httpx.ProxyError, RemoteProtocolError and
     # ReadError since the same day. What still lands here: the transport
-    # errors that are none of these — WriteError among them, the hang-up
-    # while the request is still being sent, which was not measured.
+    # errors that are none of these. httpx.WriteError is not among them in
+    # practice: httpcore 1.0.9 swallows a failed write over HTTP/1.1 and
+    # reads on, so a hang-up while the request is still being sent arrives
+    # as ReadError, above (measured 20.12.2026; a test fails if that changes).
     logger.error("unhandled_exception", exc_type=type(e).__name__, exc_info=e)
     return f"Unerwarteter Fehler. Details siehe Server-Log (Typ: {type(e).__name__})."
 

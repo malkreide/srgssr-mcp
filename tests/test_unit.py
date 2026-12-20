@@ -2737,8 +2737,8 @@ async def test_a_proxy_refusal_reaches_the_model_through_a_tool(monkeypatch):
 
 
 # Die Gegenstelle legt mitten im Austausch auf. Gemessen am 20.12.2026, an der
-# Quelle vor der Antwort, mitten im Rumpf und am Proxy beim CONNECT, ueber
-# Klartext und ueber TLS gleich: Mit FIN kommt `RemoteProtocolError`, mit RST
+# Quelle vor der Antwort, mitten im Rumpf und am Proxy beim CONNECT (die ersten
+# beiden auch ueber TLS): Mit FIN kommt `RemoteProtocolError`, mit RST
 # `ReadError` (darunter `ConnectionResetError`). Dasselbe Ereignis, zwei Typen
 # — beide oder keiner. Kein HTTP in der Antwort ist `RemoteProtocolError` in
 # beiden Faellen. Bis dahin hiess alles «Unerwarteter Fehler».
@@ -2839,6 +2839,61 @@ async def test_a_proxy_hanging_up_reaches_the_model_through_a_tool():
     assert isinstance(result, ToolErrorResponse)
     assert result.error_type == "RemoteProtocolError"
     assert "(Antwort unvollständig)" in result.message, result.message
+
+
+# Und beim Senden? Gemessen am 20.12.2026: Legt die Gegenseite auf, waehrend
+# der Rumpf noch hinausgeht, scheitert in httpcore das Schreiben mit
+# `WriteError` — und httpcore 1.0.9 verschluckt ihn ueber HTTP/1.1 und liest
+# weiter («Servers can sometimes close the request pre-emptively and then
+# respond with a well formed HTTP error response»). Bei httpx kommt `ReadError`
+# an, darunter `ConnectionResetError` oder `BrokenPipeError`. Ein
+# `httpx.WriteError` erreicht `_handle_error` in diesem Stack also nicht und ist
+# deshalb nicht abgebildet. Faellt dieser Test mit einem `WriteError`, hat sich
+# das geaendert — dann braucht er einen Zweig.
+#
+# Ein Rumpf in einem Stueck reicht dafuer nicht: anyio legt ihn auf asyncio in
+# den Transportpuffer, das Schreiben scheitert gar nicht erst, und erst das
+# Lesen meldet den Abbruch (gemessen mit 16 MB). Ein zweiter Teil nach dem
+# Auflegen erzwingt den `WriteError`; der Trace belegt, dass er entstand.
+
+
+async def test_a_hang_up_while_sending_arrives_as_a_read_error(caplog):
+    hung_up = asyncio.Event()
+
+    async def peer(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.get_extra_info("socket").setsockopt(_socket.SOL_SOCKET, _socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.close()
+        hung_up.set()
+
+    async def body():
+        yield b"a" * 100
+        await hung_up.wait()
+        await asyncio.sleep(0.1)  # let the client's transport see the RST
+        yield b"b" * 100
+
+    failed = []
+
+    async def trace(name, info):
+        if name.endswith(".failed"):
+            failed.append((name, type(info["exception"]).__name__))
+
+    server = await asyncio.start_server(peer, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/polis-api/v2/votes"
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
+            with _pytest.raises(httpx.ReadError) as exc:
+                await client.post(url, content=body(), extensions={"trace": trace})
+    finally:
+        server.close()
+    # The write really failed inside httpcore, and httpcore went on to read ...
+    assert ("http11.send_request_body.failed", "WriteError") in failed, failed
+    assert ("http11.receive_response_headers.failed", "ReadError") in failed, failed
+    # ... so the hang-up while sending gets the same message as any other.
+    msg = _server._handle_error(exc.value)
+    assert "(Antwort unvollständig)" in msg, msg
+    assert "Unerwarteter Fehler" not in msg
+    assert "upstream_response_incomplete" in caplog.text
 
 
 def test_validate_url_safe_rejects_when_any_resolved_ip_is_blocked(monkeypatch):
