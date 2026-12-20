@@ -185,10 +185,10 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     «Geändert» nach.
   - Ein Proxy, der ohne Antwort auflegt, kam als `RemoteProtocolError` und
     fiel weiter auf «Unerwarteter Fehler»; behoben im naechsten Eintrag.
-    Offen bleibt: Ein nicht erreichbarer Proxy kommt als `ConnectError` mit
-    der Adresse des Proxys und heisst «Die Verbindung zu SRG SSR kam nicht
-    zustande» — ungenau, das Log nennt die angewaehlte Adresse. Gemessen am
-    20.12.2026.
+    Ein nicht erreichbarer Proxy kam als `ConnectError` mit der Adresse des
+    Proxys und hiess «Die Verbindung zu SRG SSR kam nicht zustande» —
+    gemessen am 20.12.2026; behoben im Eintrag zum nicht erreichbaren Proxy
+    weiter unten.
 
 - **Eine abgebrochene Antwort heisst nicht mehr «Unerwarteter Fehler».**
   Stand die Verbindung und kam dann keine vollstaendige Antwort, bekam das
@@ -238,6 +238,53 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     fest und faellt, sobald er doch ankommt.
   - Eine Antwort, die kein HTTP ist, wurde wiederholt, obwohl sie wohl beim
     naechsten Mal gleich aussieht; behoben unter «Geändert».
+
+- **Ein nicht erreichbarer Proxy heisst nicht mehr wie ein Ausfall von SRG
+  SSR.** Antwortete der Proxy selbst nicht, bekam das Modell «Die Verbindung
+  zu SRG SSR kam nicht zustande (Verbindungsaufbau fehlgeschlagen)», bei
+  einem unaufloesbaren Proxy-Namen «Der Server von SRG SSR ist von hier aus
+  nicht erreichbar (Namensauflösung fehlgeschlagen)» — die Quelle
+  beschuldigt fuer den Proxy davor. Kein gemessener Vorfall: gemessen am
+  20.12.2026 mit echten Ketten, Port zu (`ConnectionRefusedError`), ein Name
+  mit zwei Adressen, beide abgewiesen (eine `ExceptionGroup` von anyio),
+  keine Route (`ENETUNREACH`, an einer Multicast-Adresse und in einem
+  Netz-Namensraum ohne `lo`) und ein unaufloesbarer Name (`gaierror`).
+  - **Die Kette unterscheidet den Proxy nicht.** Ein abgewiesener Proxy
+    kommt als derselbe `ConnectionRefusedError` wie ein abgewiesenes Ziel
+    ohne Proxy, nur mit einer anderen Adresse darin. Ob die Anfrage ueber
+    einen Proxy lief, beantwortet deshalb der Client: `_via_proxy` fragt
+    dieselbe Zuordnung ab, mit der httpx geroutet hat, samt `NO_PROXY`
+    (`_transport_for_url`, private API, gelesen in httpx 0.29.0). Faellt sie
+    weg, gilt «kein Proxy» — die bisherige Meldung —, und die Proxy-Tests
+    werden rot.
+  - Die neue Meldung kommt nur, wenn ueber einen Proxy gar keine
+    TCP-Verbindung zustande kam: Name nicht aufloesbar, oder jeder Versuch
+    mit `ECONNREFUSED` bzw. `ENETUNREACH` gescheitert. Durch einen Proxy
+    loest dieser Server keinen anderen Namen auf und waehlt keine andere
+    Adresse an; das Ziel waehlt der Proxy, und dessen Absage kommt als
+    `ProxyError` (Eintrag oben). Die Meldung: «Fehler: Der Proxy dieses
+    Servers ist von hier aus nicht erreichbar (Proxy nicht erreichbar); die
+    Anfrage hat SRG SSR nicht erreicht. … Später erneut versuchen. Details
+    stehen im Server-Log (upstream_connect_failed).»
+  - **Bewusst unveraendert, beides gemessen.** Bricht der TLS-Aufbau ab,
+    nachdem der Proxy den Tunnel geoeffnet hat (RST: `ConnectionResetError`,
+    FIN: `SSLEOFError`), ist das ebenfalls Ursache «connect», aber der Proxy
+    war erreicht; es bleibt «(Verbindungsaufbau fehlgeschlagen)». Eine Regel
+    «ueber Proxy und Ursache connect» haette hier falsch gemeldet. Ein
+    TLS-Fehler bleibt «(TLS-Aufbau fehlgeschlagen)»: Durch einen Proxy kann
+    er vom Handschlag mit dem Proxy stammen oder von dem mit SRG SSR durch
+    den Tunnel.
+  - Das Log `upstream_connect_failed` traegt jetzt `via_proxy`, auch in den
+    beiden unveraenderten Faellen — dort ist es die einzige Stelle, die den
+    Weg zeigt. Bei mehreren Adressen nennt es jeden Versuch; bisher stand
+    dort anyios «multiple connection attempts failed (2 sub-exceptions)»
+    ohne eine einzige Adresse.
+  - Wiederholt wird wie bisher: Ein Proxy, der neu startet, kann beim
+    naechsten Versuch antworten. Der Klassifizierer bekommt keine eigene
+    Art, aus demselben Grund wie beim `ProxyError`.
+  - Offen: `EHOSTUNREACH` gehoert zur selben Familie, liess sich hier aber
+    nicht erzeugen — die Sandbox beantwortet jede nicht routbare Adresse mit
+    `ECONNREFUSED` — und behaelt deshalb die bisherige Meldung.
 
 ### Geändert
 
