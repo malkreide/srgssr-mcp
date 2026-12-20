@@ -2637,6 +2637,104 @@ async def test_a_handshake_broken_off_is_a_connect_failure_not_a_tls_verdict(cap
     assert "SSLEOFError" in caplog.text
 
 
+# Ein Proxy, der den CONNECT-Tunnel nicht aufbaut. Der Client folgt
+# HTTPS_PROXY (trust_env), in einem Firmennetz also dem Firmenproxy. Bis zum
+# 20.12.2026 kam das beim Modell als «Unerwarteter Fehler … (Typ:
+# ProxyError)» an. Gemessen am selben Tag: httpx traegt die Antwort des
+# Proxys nur als Text «<Status> <Reason>» (`httpcore` formatiert "%d %s"),
+# ein eigenes Feld gibt es nicht. Der Agent-Proxy dieser Session beantwortet
+# einen unaufloesbaren Namen mit `ProxyError('502 Bad Gateway')`. Die
+# Gegenstelle hier ist ein lokaler Proxy, die Kette baut httpx selbst.
+
+
+async def _real_proxy_error(status_line: bytes) -> httpx.ProxyError:
+    async def proxy(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 " + status_line + b'\r\nProxy-Authenticate: Basic realm="corp"\r\n\r\n')
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    try:
+        async with httpx.AsyncClient(proxy=url, trust_env=False, timeout=5) as client:
+            with _pytest.raises(httpx.ProxyError) as exc:
+                await client.get("https://api.srgssr.ch/oauth/v1/accesstoken")
+    finally:
+        server.close()
+    return exc.value
+
+
+@_pytest.mark.parametrize(
+    "status_line, refused",
+    [
+        (b"407 Proxy Authentication Required", True),
+        (b"403 Forbidden", True),
+        (b"502 Bad Gateway", False),
+        (b"429 Too Many Requests", False),
+    ],
+    ids=["407", "403", "502", "429"],
+)
+async def test_a_proxy_refusal_names_the_proxy_status_not_its_words(status_line, refused, caplog):
+    status, reason = status_line.decode().split(" ", 1)
+    msg = _server._handle_error(await _real_proxy_error(status_line))
+    assert f"(Proxy-Antwort {status})" in msg, msg
+    assert "Proxy dieses Servers" in msg
+    assert "andere Parameter" in msg
+    # The status, not the proxy's own words: those are in the log.
+    for leak in (reason, "realm", "127.0.0.1", "Unerwarteter Fehler"):
+        assert leak not in msg, f"{leak!r} reached the model"
+    if refused:
+        assert msg.startswith("Konfigurationsfehler:"), msg
+        assert "Später erneut" not in msg, "a proxy that refuses refuses the next time too"
+    else:
+        assert "Später erneut versuchen" in msg
+    assert "upstream_proxy_failed" in caplog.text
+    assert status_line.decode() in caplog.text
+
+
+async def test_a_proxy_asking_for_credentials_says_so():
+    msg = _server._handle_error(await _real_proxy_error(b"407 Proxy Authentication Required"))
+    assert "Anmeldung" in msg, msg
+
+
+def test_a_proxy_error_without_a_readable_status_is_still_a_proxy_error():
+    """Defensive: httpcore writes "%d %s" today. Should that change, the
+    parametrised test above fails on the real chains — and the model still
+    hears that the proxy was in the way, not "unerwarteter Fehler"."""
+    msg = _server._handle_error(httpx.ProxyError("tunnel refused"))
+    assert "Proxy dieses Servers" in msg, msg
+    assert "Proxy-Antwort" not in msg
+    assert "tunnel refused" not in msg
+    assert "Später erneut versuchen" in msg
+
+
+async def test_a_proxy_refusal_reaches_the_model_through_a_tool(monkeypatch):
+    """End to end: the shared client behind a proxy that wants credentials."""
+    from srgssr_mcp.tools.polis import _clear_reference_cache
+
+    async def proxy(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+    try:
+        _clear_reference_cache()
+        # The guard resolves on this machine even behind a proxy; keep it off the network.
+        monkeypatch.setattr(_http_mod.socket, "getaddrinfo", lambda *a, **k: _fake_addrinfo("63.178.6.210"))
+        _http_mod._http_client = httpx.AsyncClient(
+            proxy=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", trust_env=False
+        )
+        result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
+    finally:
+        server.close()
+    assert isinstance(result, ToolErrorResponse)
+    assert result.error_type == "ProxyError"
+    assert "(Proxy-Antwort 407)" in result.message, result.message
+
+
 def test_validate_url_safe_rejects_when_any_resolved_ip_is_blocked(monkeypatch):
     # An attacker who controls DNS could rebind a hostname to multiple IPs:
     # one public, one private. We must reject the whole hostname.

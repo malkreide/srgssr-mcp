@@ -4,6 +4,7 @@ import asyncio
 import base64
 import ipaddress
 import random
+import re
 import socket
 import ssl
 import time
@@ -434,6 +435,12 @@ async def _request_with_retry(
     TLS verdict and stays retried, like the ``ConnectionResetError`` that the
     same event becomes with RST instead of FIN.
 
+    A proxy that refuses the tunnel with a 4xx other than 429 is not retried
+    either (20.12.2026), by the rule that holds for a 4xx from the source.
+    Measured with a local proxy answering 407 or 403, the ladder cost 4
+    CONNECTs and 10.8 to 19.3 s per call. A 5xx from the proxy says it did
+    not get through, and stays retried.
+
     ``deadline`` is a :func:`time.monotonic` timestamp shared with the caller,
     so a token refresh and the request it authorises spend one budget between
     them rather than one each.
@@ -498,6 +505,12 @@ async def _request_with_retry(
             # `_connect_failure` leaves out a handshake the peer broke off —
             # that one may pass, and stays retried.
             if isinstance(e, httpx.ConnectError) and _connect_failure(e)[0] == "tls":
+                break
+            # A proxy that refuses the tunnel (407: wants credentials, 403:
+            # host not allowed) refuses it next time too. Until 20.12.2026: 4
+            # CONNECTs and 10.8 to 19.3 s of waits (measured), for an answer
+            # certain after the first.
+            if isinstance(e, httpx.ProxyError) and _proxy_refuses(_proxy_status(e)):
                 break
 
     # Giving up names the request, how many times it went out and how long it
@@ -801,6 +814,26 @@ def _connect_failure(e: httpx.ConnectError) -> tuple[str, BaseException]:
     return "connect", chain[-1]
 
 
+def _proxy_status(e: httpx.ProxyError) -> int | None:
+    """The status a proxy answered the CONNECT with, or None.
+
+    httpx has no field for it. httpcore raises ``ProxyError("%d %s" %
+    (status, reason))`` when the proxy does not answer 2xx (httpcore 1.0.9,
+    read 20.12.2026), so the status is the leading number of the text.
+    """
+    match = re.match(r"(\d{3})\b", str(e))
+    return int(match.group(1)) if match else None
+
+
+def _proxy_refuses(status: int | None) -> bool:
+    """A 4xx from the proxy is its answer, and the next answer is the same.
+
+    The same rule as for a 4xx from the source: not retried, except 429. A 5xx
+    says the proxy did not get through to SRG SSR, and that may pass.
+    """
+    return status is not None and 400 <= status < 500 and status != 429
+
+
 def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # The status, never the parser text; the body is in the log under
     # `upstream_non_json`. "HTTP 200" rather than "Fehler 200": a 200 is not
@@ -905,6 +938,36 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
             "fehlgeschlagen). An der Anfrage liegt es nicht, andere Parameter ändern "
             "daran nichts. Später erneut versuchen."
         )
+    # A proxy between this server and SRG SSR did not open the tunnel. The
+    # client follows HTTPS_PROXY, so in a corporate network this is the
+    # corporate proxy. Until 20.12.2026 this fell through to "Unerwarteter
+    # Fehler … (Typ: ProxyError)". The model gets the proxy's status, not its
+    # reason phrase — that is the proxy's own text, and it goes to the log.
+    # Never "Fehler 502": scripts/classify_live_run.py reads "Fehler NNN" as
+    # the status of SRG SSR and would blame the source for the proxy's answer.
+    if isinstance(e, httpx.ProxyError):
+        status = _proxy_status(e)
+        logger.warning("upstream_proxy_failed", proxy_status=status, detail=str(e)[:200])
+        if status == 407:
+            return (
+                "Konfigurationsfehler: Der Proxy dieses Servers verlangt eine Anmeldung "
+                "(Proxy-Antwort 407); die Anfrage hat SRG SSR nicht erreicht. Das liegt an "
+                "der Proxy-Konfiguration dieses Servers, nicht an der Anfrage; andere "
+                "Parameter ändern daran nichts, ein sofortiger neuer Versuch auch nicht."
+            )
+        if _proxy_refuses(status):
+            return (
+                "Konfigurationsfehler: Der Proxy dieses Servers hat die Verbindung zu SRG SSR "
+                f"abgelehnt (Proxy-Antwort {status}); die Anfrage hat SRG SSR nicht erreicht. "
+                "Das liegt an der Proxy-Konfiguration dieses Servers, nicht an der Anfrage; "
+                "andere Parameter ändern daran nichts, ein sofortiger neuer Versuch auch nicht."
+            )
+        shown = f" (Proxy-Antwort {status})" if status is not None else ""
+        return (
+            f"Fehler: Der Proxy dieses Servers hat keine Verbindung zu SRG SSR aufgebaut{shown}; "
+            "die Anfrage hat SRG SSR nicht erreicht. An der Anfrage liegt es nicht, andere "
+            "Parameter ändern daran nichts. Später erneut versuchen."
+        )
     # Defense-in-Depth (OBS-002): never include str(e) in the user-facing
     # message — internals like resolved hostnames or socket details would
     # otherwise reach the LLM. Full exception incl. stacktrace is logged to
@@ -916,9 +979,10 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # "Konfigurationsfehler" branch while this comment named gaierror as
     # masked. A DNS failure at connect time landed here until 20.12.2026, as
     # ConnectError("[Errno -2] Name or service not known"); it now has its
-    # own branch above. What still lands here: httpx.ProxyError (a proxy that
-    # refuses the tunnel, measured 20.12.2026 behind the agent proxy) and
-    # the other transport errors that are not ConnectError.
+    # own branch above, as does httpx.ProxyError since the same day. What
+    # still lands here: the transport errors that are neither, among them
+    # RemoteProtocolError — also what a proxy that hangs up without
+    # answering the CONNECT produces (measured 20.12.2026).
     logger.error("unhandled_exception", exc_type=type(e).__name__, exc_info=e)
     return f"Unerwarteter Fehler. Details siehe Server-Log (Typ: {type(e).__name__})."
 

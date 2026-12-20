@@ -182,6 +182,57 @@ async def test_a_tls_failure_says_where_it_stopped(caplog):
     assert event["exc_type"] == "ConnectError"
 
 
+# A proxy that refuses the tunnel. Measured 20.12.2026 with a local proxy and
+# real waits: 407 and 403 each cost 4 CONNECTs and 10.8 to 19.3 s per call
+# (three runs) — the same ladder as TLS, for the same certain answer. A 4xx
+# from the proxy is handled like a 4xx from the source: not retried, except
+# 429. A 5xx says the proxy did not get through, and that may pass.
+
+
+async def _connects_for(status_line: bytes) -> int:
+    connects = []
+
+    async def proxy(reader, writer):
+        connects.append(await reader.readuntil(b"\r\n\r\n"))
+        writer.write(b"HTTP/1.1 " + status_line + b"\r\nContent-Length: 0\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+    h._http_client = httpx.AsyncClient(  # conftest closes it
+        proxy=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", trust_env=False
+    )
+    try:
+        with pytest.raises(httpx.ProxyError):
+            await h._request_with_retry("GET", URL)
+    finally:
+        server.close()
+    assert all(c.startswith(b"CONNECT ") for c in connects), "the proxy was not asked for a tunnel"
+    return len(connects)
+
+
+@pytest.mark.parametrize(
+    "status_line, expected",
+    [
+        (b"407 Proxy Authentication Required", 1),
+        (b"403 Forbidden", 1),
+        (b"429 Too Many Requests", RETRY_ATTEMPTS),
+        (b"502 Bad Gateway", RETRY_ATTEMPTS),
+    ],
+    ids=["407", "403", "429", "502"],
+)
+async def test_a_proxy_refusal_is_not_retried_a_proxy_failure_is(status_line, expected):
+    assert await _connects_for(status_line) == expected
+
+
+async def test_a_proxy_refusal_says_where_it_stopped(caplog):
+    await _connects_for(b"407 Proxy Authentication Required")
+    [event] = _gave_up(caplog)
+    assert event["url"] == URL
+    assert event["attempts"] == 1
+    assert event["exc_type"] == "ProxyError"
+
+
 # --- How fast ---------------------------------------------------------------
 
 
