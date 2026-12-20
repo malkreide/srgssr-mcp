@@ -5,6 +5,7 @@ import base64
 import ipaddress
 import random
 import socket
+import ssl
 import time
 import unicodedata
 from datetime import UTC, datetime
@@ -418,6 +419,10 @@ async def _request_with_retry(
     A DNS failure *inside* httpx is a different path: the pin cache is warm,
     a new connection is opened, the resolver fails there. httpx raises
     :class:`httpx.ConnectError`, and that is retried like any network error.
+    The caller sees the same message either way (:func:`_handle_error`); only
+    the retry differs. The same goes for a TLS failure, which is retried here
+    although it does not pass by itself — a finding of 20.12.2026, left for a
+    change of its own.
 
     ``deadline`` is a :func:`time.monotonic` timestamp shared with the caller,
     so a token refresh and the request it authorises spend one budget between
@@ -725,6 +730,59 @@ async def _safe_api_get(url: str, params: dict | None = None, not_found_hint: st
 UPSTREAM_UNAVAILABLE_STATUSES = frozenset({502, 503, 504})
 
 
+# No request went out, so SRG SSR said nothing about its service — the message
+# must not read like the 503 one ("SRG SSR meldet …"). "Von hier aus" is as far
+# as the fact goes: the name did not resolve on this machine. One wording for
+# both places the lookup can fail: in the SSRF guard (cold pin cache) and in
+# httpx (warm pin cache, new connection). Same outage, same message.
+# scripts/classify_live_run.py reads "(Namensauflösung fehlgeschlagen)".
+_DNS_FAILURE_MESSAGE = (
+    "Fehler: Der Server von SRG SSR ist von hier aus nicht erreichbar "
+    "(Namensauflösung fehlgeschlagen). An der Anfrage liegt es nicht, "
+    "andere Parameter ändern daran nichts. Später erneut versuchen."
+)
+
+
+def _exception_chain(e: BaseException) -> list[BaseException]:
+    """``e`` and what it was raised from, outermost first.
+
+    Follows ``__cause__`` and, where that is empty, ``__context__``. httpx
+    raises its ConnectError *from* httpcore's, but httpcore's connection pool
+    re-raises with ``raise exc from None``, which clears ``__cause__``: in all
+    four chains measured on 20.12.2026 (DNS, refused, TLS, broken-off
+    handshake) the socket or SSL error hangs off httpcore's ConnectError as
+    ``__context__`` only. ``__cause__`` alone would never reach it.
+    """
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    link: BaseException | None = e
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        chain.append(link)
+        link = link.__cause__ or link.__context__
+    return chain
+
+
+def _connect_failure(e: httpx.ConnectError) -> tuple[str, BaseException]:
+    """Why the connection was not established: ``dns``, ``tls`` or ``connect``.
+
+    Returns the cause and the exception that shows it — for ``connect`` the
+    innermost one, which names the socket error.
+
+    ``SSLEOFError`` is an ``SSLError`` but no TLS verdict: the peer closed
+    mid-handshake. With RST instead of FIN the same event arrives as
+    ``ConnectionResetError`` (both measured 20.12.2026), so it is a
+    ``connect`` failure — one that may pass.
+    """
+    chain = _exception_chain(e)
+    for link in chain:
+        if isinstance(link, socket.gaierror):
+            return "dns", link
+        if isinstance(link, ssl.SSLError) and not isinstance(link, ssl.SSLEOFError):
+            return "tls", link
+    return "connect", chain[-1]
+
+
 def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # The status, never the parser text; the body is in the log under
     # `upstream_non_json`. "HTTP 200" rather than "Fehler 200": a 200 is not
@@ -735,17 +793,9 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
             "lesbaren Daten (kein JSON). Mit anderen Parametern lässt sich das nicht "
             "beheben. Später erneut versuchen."
         )
-    # No request went out, so SRG SSR said nothing about its service — the
-    # message must not read like the 503 one ("SRG SSR meldet …"). "Von hier
-    # aus" is as far as the fact goes: the name did not resolve on this
-    # machine. The resolver's text is in the log under `dns_resolution_failed`.
-    # scripts/classify_live_run.py reads "(Namensauflösung fehlgeschlagen)".
+    # The resolver's text is in the log under `dns_resolution_failed`.
     if isinstance(e, NameResolutionError):
-        return (
-            "Fehler: Der Server von SRG SSR ist von hier aus nicht erreichbar "
-            "(Namensauflösung fehlgeschlagen). An der Anfrage liegt es nicht, "
-            "andere Parameter ändern daran nichts. Später erneut versuchen."
-        )
+        return _DNS_FAILURE_MESSAGE
     # Raised by the tools with a message that already says what to do; the
     # prefix only has to name whose side the fault is on.
     if isinstance(e, InputError):
@@ -811,6 +861,33 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # that names no cause and suggests nothing.
     if isinstance(e, httpx.TimeoutException | TimeoutError):
         return "Fehler: Anfrage hat das Timeout überschritten. Bitte erneut versuchen."
+    # The connection was never established, so no request went out. Until
+    # 20.12.2026 this fell through to "Unerwarteter Fehler … (Typ:
+    # ConnectError)": a message that names no cause, for a fault whose cause
+    # is known. The socket and SSL text stays in the log, as OBS-002 requires.
+    # scripts/classify_live_run.py reads the parenthesised cause.
+    if isinstance(e, httpx.ConnectError):
+        cause, shown = _connect_failure(e)
+        logger.warning("upstream_connect_failed", cause=cause, root_type=type(shown).__name__, detail=str(shown))
+        if cause == "dns":
+            return _DNS_FAILURE_MESSAGE
+        # No "später erneut": a certificate that is not accepted, or a peer
+        # that speaks no TLS, is still so a moment later — and the retry loop
+        # has already tried again (see _request_with_retry: it does not tell
+        # TLS apart from other connect errors).
+        if cause == "tls":
+            return (
+                "Fehler: Die Verbindung zu SRG SSR kam nicht zustande (TLS-Aufbau "
+                "fehlgeschlagen) — die Gegenstelle hat sich nicht mit einem gültigen "
+                "Zertifikat ausgewiesen oder spricht kein TLS. An der Anfrage liegt es "
+                "nicht, andere Parameter ändern daran nichts, ein sofortiger neuer "
+                "Versuch auch nicht. Details stehen im Server-Log (upstream_connect_failed)."
+            )
+        return (
+            "Fehler: Die Verbindung zu SRG SSR kam nicht zustande (Verbindungsaufbau "
+            "fehlgeschlagen). An der Anfrage liegt es nicht, andere Parameter ändern "
+            "daran nichts. Später erneut versuchen."
+        )
     # Defense-in-Depth (OBS-002): never include str(e) in the user-facing
     # message — internals like resolved hostnames or socket details would
     # otherwise reach the LLM. Full exception incl. stacktrace is logged to
@@ -820,9 +897,11 @@ def _handle_error(e: Exception, not_found_hint: str | None = None) -> str:
     # failure is NameResolutionError, above; until 18.12.2026 it was a
     # ValueError and passed the gaierror text through the
     # "Konfigurationsfehler" branch while this comment named gaierror as
-    # masked. A DNS failure at connect time does land here: httpx wraps it as
-    # ConnectError("[Errno -2] Name or service not known") (measured
-    # 18.12.2026), and only the type name goes out.
+    # masked. A DNS failure at connect time landed here until 20.12.2026, as
+    # ConnectError("[Errno -2] Name or service not known"); it now has its
+    # own branch above. What still lands here: httpx.ProxyError (a proxy that
+    # refuses the tunnel, measured 20.12.2026 behind the agent proxy) and
+    # the other transport errors that are not ConnectError.
     logger.error("unhandled_exception", exc_type=type(e).__name__, exc_info=e)
     return f"Unerwarteter Fehler. Details siehe Server-Log (Typ: {type(e).__name__})."
 

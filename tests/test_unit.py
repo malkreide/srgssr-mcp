@@ -2525,6 +2525,118 @@ async def test_dns_failure_reaches_the_model_without_socket_text(monkeypatch, ca
     assert "Name or service not known" in caplog.text
 
 
+# Scheitert der Verbindungsaufbau erst in httpx, kommt ein `httpx.ConnectError`
+# — und bis zum 20.12.2026 beim Modell «Unerwarteter Fehler … (Typ:
+# ConnectError)». Gemessen am selben Tag, was darunter steckt: DNS
+# (`socket.gaierror`), eine abgewiesene Verbindung (`ConnectionRefusedError`
+# hinter anyios «All connection attempts failed», teils ueber `__context__`
+# statt `__cause__` verkettet), TLS (`ssl.SSLError`, auch
+# `SSLCertVerificationError`) und ein abgebrochener Handshake (`SSLEOFError`
+# bei FIN, `ConnectionResetError` bei RST). Die Ketten hier sind echt, von
+# httpx selbst erzeugt, nicht von Hand gebaut: Aendert httpx seine
+# Verkettung, fallen sie. Nur das Zertifikat braucht `cryptography`, das hier
+# keine Abhaengigkeit ist; seine Kette (`SSLCertVerificationError` direkt
+# unter httpcore) ist gemessen, aber nicht nachgestellt.
+
+
+def _free_port() -> int:
+    s = _socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+async def _real_connect_error(url: str) -> httpx.ConnectError:
+    async with httpx.AsyncClient(trust_env=False, timeout=5) as client:
+        with _pytest.raises(httpx.ConnectError) as exc:
+            await client.get(url)
+    return exc.value
+
+
+async def _hangs_up_after_hello(reader, writer):
+    """A TLS peer that reads the ClientHello and closes — FIN, not RST."""
+    await reader.read(1)
+    writer.close()
+
+
+async def _answers_in_plain_http(reader, writer):
+    """Not a TLS server: whatever the client sends, the answer is plain HTTP."""
+    await reader.read(1)
+    writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+    await writer.drain()
+    await reader.read()  # stay open until the client gives up
+    writer.close()
+
+
+async def test_a_dns_failure_inside_httpx_reads_like_the_guards_own(monkeypatch, caplog):
+    """The finding: same outage, two messages, depending on the age of the pin cache."""
+    from srgssr_mcp.tools.polis import _clear_reference_cache
+
+    _clear_reference_cache()
+    # Warm pin cache: the guard does not resolve, httpx does.
+    _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ip": "63.178.6.210", "resolved_at": time.monotonic()}
+    # No proxy, so httpx resolves api.srgssr.ch itself; conftest closes the client.
+    _http_mod._http_client = httpx.AsyncClient(trust_env=False)
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _unresolvable)
+    result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
+    assert isinstance(result, ToolErrorResponse)
+    assert result.error_type == "ConnectError"
+    assert result.message == _server._handle_error(_http_mod.NameResolutionError("api.srgssr.ch"))
+    assert "Errno" not in result.message
+    assert "upstream_connect_failed" in caplog.text
+    assert "Name or service not known" in caplog.text
+
+
+async def test_a_refused_connection_is_named_without_the_socket_text(caplog):
+    err = await _real_connect_error(f"https://127.0.0.1:{_free_port()}/")
+    msg = _server._handle_error(err)
+    assert "(Verbindungsaufbau fehlgeschlagen)" in msg, msg
+    assert "andere Parameter" in msg
+    assert "Später erneut versuchen" in msg
+    for leak in ("Errno", "127.0.0.1", "connection attempts", "Connect call"):
+        assert leak not in msg, f"{leak!r} reached the model"
+    assert "upstream_connect_failed" in caplog.text
+    # The innermost cause, not just anyio's summary "All connection attempts failed".
+    assert "ConnectionRefusedError" in caplog.text
+
+
+async def test_a_tls_failure_is_named_without_retry_advice(caplog):
+    """A certificate that is not accepted does not heal by itself — no "später erneut"."""
+    server = await asyncio.start_server(_answers_in_plain_http, "127.0.0.1", 0)
+    try:
+        err = await _real_connect_error(f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}/")
+    finally:
+        server.close()
+    msg = _server._handle_error(err)
+    assert "(TLS-Aufbau fehlgeschlagen)" in msg, msg
+    assert "andere Parameter" in msg
+    assert "Später erneut" not in msg, "no retry advice for a fault that does not pass by itself"
+    for leak in ("SSL", "_ssl.c", "127.0.0.1"):
+        assert leak not in msg, f"{leak!r} reached the model"
+    assert "upstream_connect_failed" in caplog.text
+    assert "SSLError" in caplog.text
+
+
+async def test_a_handshake_broken_off_is_a_connect_failure_not_a_tls_verdict(caplog):
+    """`SSLEOFError` is an `SSLError`, but it says nothing about the certificate.
+
+    The peer hung up mid-handshake; with RST instead of FIN the same event
+    arrives as `ConnectionResetError`. Both may pass — so retry advice stays.
+    """
+    server = await asyncio.start_server(_hangs_up_after_hello, "127.0.0.1", 0)
+    try:
+        err = await _real_connect_error(f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}/")
+    finally:
+        server.close()
+    msg = _server._handle_error(err)
+    assert "(Verbindungsaufbau fehlgeschlagen)" in msg, msg
+    assert "Später erneut versuchen" in msg
+    for leak in ("TLS", "SSL", "EOF", "_ssl.c"):
+        assert leak not in msg, f"{leak!r} reached the model"
+    assert "SSLEOFError" in caplog.text
+
+
 def test_validate_url_safe_rejects_when_any_resolved_ip_is_blocked(monkeypatch):
     # An attacker who controls DNS could rebind a hostname to multiple IPs:
     # one public, one private. We must reject the whole hostname.

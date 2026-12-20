@@ -108,6 +108,50 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     Text weiter durch: Er enthaelt nur Schema und Host der URL und die
     Allowlist, alles im Modul festgelegt und im README oeffentlich.
 
+- **Ein gescheiterter Verbindungsaufbau heisst nicht mehr «Unerwarteter
+  Fehler».** Scheiterte die Verbindung erst in httpx, bekam das Modell
+  «Unerwarteter Fehler. Details siehe Server-Log (Typ: ConnectError).» — eine
+  Meldung ohne Ursache, fuer einen Fehler, dessen Ursache bekannt ist. Am
+  deutlichsten beim DNS: Ist der Pin-Cache des SSRF-Schutzes warm, loest
+  nicht der Schutz auf, sondern httpx, und derselbe Ausfall hiess je nach
+  Alter des Caches einmal «Namensauflösung fehlgeschlagen» und einmal
+  «Unerwarteter Fehler». Kein gemessener Vorfall: Was unter
+  `httpx.ConnectError` steckt, wurde am 20.12.2026 mit echten Verbindungen
+  gemessen und mit Unit-Tests bestaetigt, bevor etwas geaendert wurde.
+  - `_handle_error` hat einen Zweig fuer `httpx.ConnectError` und liest die
+    Ursache aus der Exception-Kette:
+    - `socket.gaierror` → dieselbe Meldung wie beim Schutz, Wort fuer Wort.
+    - `ssl.SSLError` (Zertifikat nicht akzeptiert, Gegenstelle spricht kein
+      TLS) → «Fehler: Die Verbindung zu SRG SSR kam nicht zustande
+      (TLS-Aufbau fehlgeschlagen) — …», **ohne** «spaeter erneut»: Ein
+      Zertifikat, das nicht akzeptiert wird, ist es einen Moment spaeter
+      immer noch.
+    - alles andere (abgewiesen, zurueckgesetzt, Handshake abgebrochen) →
+      «Fehler: Die Verbindung zu SRG SSR kam nicht zustande
+      (Verbindungsaufbau fehlgeschlagen). An der Anfrage liegt es nicht,
+      andere Parameter ändern daran nichts. Später erneut versuchen.»
+  - `ssl.SSLEOFError` zaehlt bewusst nicht als TLS-Befund. Es ist zwar ein
+    `SSLError`, sagt aber nur, dass die Gegenstelle mitten im Handshake
+    aufgelegt hat; mit RST statt FIN kommt dasselbe Ereignis als
+    `ConnectionResetError` an (beides gemessen).
+  - Die Ursache haengt in allen vier gemessenen Ketten (DNS, abgewiesen,
+    TLS, abgebrochener Handshake) nur als `__context__` an httpcores
+    `ConnectError`: Dessen Verbindungspool wirft mit `raise exc from None`
+    neu und loescht damit `__cause__`. Die Kette folgt deshalb beidem; wer
+    nur `__cause__` liest, erkennt keinen einzigen Fall.
+  - Socket- bzw. SSL-Text gehen ins Log (`upstream_connect_failed`, mit
+    Ursache und Typ der innersten Exception), nicht zum Modell — wie OBS-002
+    es verlangt.
+  - `scripts/classify_live_run.py` schreibt dafuer «keine Anfrage gesendet
+    (Verbindungsaufbau fehlgeschlagen)» bzw. «(TLS-Aufbau fehlgeschlagen)»
+    statt «ohne HTTP-Status», mit «ueber das Schema sagt dieser Lauf
+    nichts». Ein DNS-Ausfall in httpx steht dort jetzt wie einer im Schutz.
+  - Unveraendert und als Befund offen: Ein TLS-Fehler wird wie jeder
+    Netzwerkfehler wiederholt, obwohl er nicht von selbst vergeht. Und ein
+    `httpx.ProxyError` — ein Proxy, der den Tunnel verweigert, am 20.12.2026
+    hinter dem Agent-Proxy gemessen — faellt weiter auf «Unerwarteter
+    Fehler».
+
 ### Geändert
 
 - **Ein Timeout heisst im Live-Lauf jetzt «keine Antwort», nicht «ohne

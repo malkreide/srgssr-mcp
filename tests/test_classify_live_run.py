@@ -91,6 +91,39 @@ def dns_message() -> str:
     return f"AssertionError: NameResolutionError: {_handle_error(NameResolutionError('api.srgssr.ch'))}"
 
 
+def connect_message(cause: BaseException) -> str:
+    """Was das Werkzeug meldet, wenn der Verbindungsaufbau scheiterte — nicht abgeschrieben.
+
+    Die Meldung kommt aus dem echten `_handle_error`; nur die Kette darunter
+    ist hier von Hand gebaut, damit dieser Test ohne Netz auskommt — in der
+    Form, die am 20.12.2026 gemessen wurde: httpx `from` einer Zwischenstufe,
+    darunter die Ursache nur als `__context__`. Die Zwischenstufe ist bei httpx
+    httpcores ConnectError; importiert wird es nicht, weil httpcore keine
+    erklaerte Abhaengigkeit ist (warum darauf kein Verlass ist, steht in
+    `test_dependencies.py`). Dass httpx die Kette so baut, halten die Tests in
+    `test_unit.py` mit echten Verbindungen fest.
+    """
+    import httpx
+
+    from srgssr_mcp._http import _handle_error
+
+    inner = Exception(str(cause))
+    inner.__context__ = cause
+    err = httpx.ConnectError(str(cause))
+    err.__cause__ = inner
+    return f"AssertionError: ConnectError: {_handle_error(err)}"
+
+
+def refused() -> BaseException:
+    return ConnectionRefusedError(111, "Connect call failed ('63.178.6.210', 443)")
+
+
+def untrusted() -> BaseException:
+    import ssl
+
+    return ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+
+
 def cli(*extra: str) -> tuple[str, str]:
     """Ruft `main` mit gesetztem $GITHUB_OUTPUT und liest zurueck, was ankam."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -300,6 +333,44 @@ class FailureDetailTest(unittest.TestCase):
         )
         self.assertIn("test_a (Namensaufloesung fehlgeschlagen, keine Anfrage gesendet)", reason)
         self.assertIn("test_b (ohne HTTP-Status)", reason)
+        self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
+
+    def test_ein_dns_ausfall_in_httpx_ist_derselbe_befund(self):
+        """Warmer Pin-Cache: httpx loest auf, nicht der Waechter — dieselbe Zeile im Issue."""
+        import socket
+
+        _, reason = self._state(cases(("test_a", connect_message(socket.gaierror(-2, "Name or service not known")))))
+        self.assertIn("keine Anfrage gesendet (Namensaufloesung fehlgeschlagen)", reason)
+
+    def test_ein_abgewiesener_verbindungsaufbau_heisst_nicht_drift(self):
+        """Bis zum 20.12.2026 stand das als «ohne HTTP-Status» im Issue, also als moegliche Drift."""
+        state, reason = self._state(cases(*((name, connect_message(refused())) for name in self.POLIS)))
+        self.assertEqual(state, clr.FINDING, "ein Ausfall gehoert weiter ins Issue")
+        self.assertIn("keine Anfrage gesendet (Verbindungsaufbau fehlgeschlagen)", reason)
+        self.assertIn("ueber das Schema sagt dieser Lauf nichts", reason)
+        self.assertNotIn("ohne HTTP-Status", reason)
+        self.assertNotIn("Quelle nicht erreichbar", reason, "eine Statusantwort gab es nicht")
+
+    def test_ein_tls_fehler_heisst_nicht_drift(self):
+        state, reason = self._state(cases(*((name, connect_message(untrusted())) for name in self.POLIS)))
+        self.assertEqual(state, clr.FINDING)
+        self.assertIn("keine Anfrage gesendet (TLS-Aufbau fehlgeschlagen)", reason)
+        self.assertIn("ueber das Schema sagt dieser Lauf nichts", reason)
+        self.assertNotIn("ohne HTTP-Status", reason)
+        self.assertNotIn("Verbindungsaufbau", reason, "TLS ist ein eigener Befund, kein Netzausfall")
+
+    def test_verbindungsfehler_neben_einer_zusicherung(self):
+        """Jeder Fall einzeln benannt — und eine gefallene Zusicherung bleibt eine."""
+        _, reason = self._state(
+            cases(
+                ("test_a", connect_message(refused())),
+                ("test_b", connect_message(untrusted())),
+                ("test_c", "AssertionError: expected a schedule for srf-1"),
+            )
+        )
+        self.assertIn("test_a (Verbindungsaufbau fehlgeschlagen, keine Anfrage gesendet)", reason)
+        self.assertIn("test_b (TLS-Aufbau fehlgeschlagen, keine Anfrage gesendet)", reason)
+        self.assertIn("test_c (ohne HTTP-Status)", reason)
         self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
 
     def test_der_status_der_antwort_ohne_json_wird_gelesen(self):
