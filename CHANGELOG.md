@@ -183,12 +183,55 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     sagt, ein sofortiger neuer Versuch aendere nichts, und der Server haelt
     sich vom ersten Tag an daran — beim TLS holte das erst der Eintrag unter
     «Geändert» nach.
-  - Offen: Ein Proxy, der ohne Antwort auflegt, kommt als
-    `RemoteProtocolError` und faellt weiter auf «Unerwarteter Fehler». Ein
-    nicht erreichbarer Proxy kommt als `ConnectError` mit der Adresse des
-    Proxys und heisst «Die Verbindung zu SRG SSR kam nicht zustande» —
-    ungenau, das Log nennt die angewaehlte Adresse. Beides gemessen am
+  - Ein Proxy, der ohne Antwort auflegt, kam als `RemoteProtocolError` und
+    fiel weiter auf «Unerwarteter Fehler»; behoben im naechsten Eintrag.
+    Offen bleibt: Ein nicht erreichbarer Proxy kommt als `ConnectError` mit
+    der Adresse des Proxys und heisst «Die Verbindung zu SRG SSR kam nicht
+    zustande» — ungenau, das Log nennt die angewaehlte Adresse. Gemessen am
     20.12.2026.
+
+- **Eine abgebrochene Antwort heisst nicht mehr «Unerwarteter Fehler».**
+  Stand die Verbindung und kam dann keine vollstaendige Antwort, bekam das
+  Modell «Unerwarteter Fehler. Details siehe Server-Log (Typ:
+  RemoteProtocolError).» — oder «(Typ: ReadError)», je nachdem, wie die
+  Gegenseite aufgelegt hatte. Kein gemessener Vorfall: gemessen am
+  20.12.2026 mit lokalen Gegenstellen, im Klartext an der Quelle vor der
+  Antwort, mitten im Rumpf (`Content-Length` und chunked) und am Proxy beim
+  `CONNECT`; ueber TLS vor der Antwort und mitten im Rumpf (`Content-Length`).
+  - **Dasselbe Ereignis, zwei Typen.** Legt die Gegenseite mit FIN auf,
+    meldet httpx `RemoteProtocolError` («Server disconnected without sending
+    a response.», «peer closed connection without sending complete message
+    body …»); mit RST `ReadError` mit `ConnectionResetError` darunter. Das
+    gilt in jedem gemessenen Fall, ueber TLS genauso. Wer nur
+    `RemoteProtocolError` abbildet, gibt demselben Ausfall je nach Art des
+    Verbindungsabbaus eine klare Meldung oder «Unerwarteter Fehler». Beide
+    Typen werden deshalb abgebildet — wie schon `SSLEOFError` und
+    `ConnectionResetError` im Eintrag zum Verbindungsaufbau.
+  - Eine Antwort, die gar kein HTTP ist, kommt in beiden Faellen als
+    `RemoteProtocolError` («illegal status line: …») und bekommt dieselbe
+    Meldung: «Fehler: Auf die Anfrage an SRG SSR kam keine vollständige
+    Antwort (Antwort unvollständig) — die Verbindung endete mitten im
+    Austausch, oder was ankam, war kein lesbares HTTP. Wer aufgelegt hat,
+    SRG SSR oder ein Netzelement dazwischen, ist von hier aus nicht zu
+    sehen. … Später erneut versuchen.» Was das Modell tun kann, ist in
+    beiden Faellen dasselbe; die Unterscheidung steht im Log
+    (`upstream_response_incomplete`, mit Typ und Text der innersten
+    Exception).
+  - Bewusst nicht «keine Anfrage gesendet»: Die Anfrage kann hinausgegangen
+    sein. Und nicht «SRG SSR hat …»: Wer aufgelegt hat, sagt der Fehler
+    nicht.
+  - Beide Typen werden weiter wiederholt, jetzt von einem Test
+    festgehalten: Ihr Typ sagt nicht, ob der Abbruch anhaelt, und nichts in
+    ihnen spricht fuer eine Ausnahme von der Regel fuer Transportfehler.
+  - `scripts/classify_live_run.py` schreibt dafuer «keine vollstaendige
+    Antwort» bzw. «Antwort unvollstaendig» statt «ohne HTTP-Status», mit
+    «ueber das Schema sagt dieser Lauf nichts». Anders als beim Proxy kann
+    das im Live-Lauf vorkommen: Der spricht direkt mit SRG SSR.
+  - Offen: `httpx.WriteError`, das Auflegen waehrend die Anfrage noch
+    hinausgeht, faellt weiter auf «Unerwarteter Fehler» — nicht gemessen,
+    deshalb nicht abgebildet. Und eine Antwort, die kein HTTP ist, wird
+    wiederholt, obwohl sie wohl beim naechsten Mal gleich aussieht; vom
+    Abbruch unterscheiden liesse sie sich nur am Text von h11.
 
 ### Geändert
 

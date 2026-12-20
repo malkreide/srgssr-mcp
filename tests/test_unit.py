@@ -2385,6 +2385,7 @@ def test_handle_error_404_with_hint_appends_recovery_tip():
 # ---------------------------------------------------------------------------
 
 import socket as _socket  # noqa: E402
+import struct  # noqa: E402
 import time  # noqa: E402
 from urllib.parse import urlparse  # noqa: E402
 
@@ -2733,6 +2734,111 @@ async def test_a_proxy_refusal_reaches_the_model_through_a_tool(monkeypatch):
     assert isinstance(result, ToolErrorResponse)
     assert result.error_type == "ProxyError"
     assert "(Proxy-Antwort 407)" in result.message, result.message
+
+
+# Die Gegenstelle legt mitten im Austausch auf. Gemessen am 20.12.2026, an der
+# Quelle vor der Antwort, mitten im Rumpf und am Proxy beim CONNECT, ueber
+# Klartext und ueber TLS gleich: Mit FIN kommt `RemoteProtocolError`, mit RST
+# `ReadError` (darunter `ConnectionResetError`). Dasselbe Ereignis, zwei Typen
+# — beide oder keiner. Kein HTTP in der Antwort ist `RemoteProtocolError` in
+# beiden Faellen. Bis dahin hiess alles «Unerwarteter Fehler».
+
+_HANG_UPS = {
+    # id: (what the peer sends before hanging up, RST?, via proxy?, type, root text in the log)
+    "before-response-fin": (b"", False, False, httpx.RemoteProtocolError, "Server disconnected"),
+    "before-response-rst": (b"", True, False, httpx.ReadError, "Connection reset by peer"),
+    "mid-body-fin": (
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789",
+        False,
+        False,
+        httpx.RemoteProtocolError,
+        "peer closed connection",
+    ),
+    "mid-body-rst": (
+        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789",
+        True,
+        False,
+        httpx.ReadError,
+        "Connection reset by peer",
+    ),
+    "not-http": (b"GARBAGE\r\n\r\n", False, False, httpx.RemoteProtocolError, "illegal status line"),
+    "proxy-fin": (b"", False, True, httpx.RemoteProtocolError, "Server disconnected"),
+    "proxy-rst": (b"", True, True, httpx.ReadError, "Connection reset by peer"),
+}
+
+
+def _hanging_up(send: bytes, rst: bool):
+    async def peer(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        if send:
+            writer.write(send)
+            await writer.drain()
+            await asyncio.sleep(0.05)
+        if rst:  # linger on, timeout 0: close sends RST instead of FIN
+            writer.get_extra_info("socket").setsockopt(_socket.SOL_SOCKET, _socket.SO_LINGER, struct.pack("ii", 1, 0))
+        writer.close()
+
+    return peer
+
+
+async def _real_hang_up(case: str) -> Exception:
+    send, rst, via_proxy, expected_type, _ = _HANG_UPS[case]
+    server = await asyncio.start_server(_hanging_up(send, rst), "127.0.0.1", 0)
+    address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    if via_proxy:
+        client = httpx.AsyncClient(proxy=f"http://{address}", trust_env=False, timeout=5)
+        url = "https://api.srgssr.ch/polis-api/v2/votes"
+    else:
+        # Plain HTTP: the same hang-ups over TLS arrive as the same types (measured).
+        client = httpx.AsyncClient(trust_env=False, timeout=5)
+        url = f"http://{address}/polis-api/v2/votes"
+    try:
+        async with client:
+            with _pytest.raises(expected_type) as exc:
+                await client.get(url)
+    finally:
+        server.close()
+    return exc.value
+
+
+@_pytest.mark.parametrize("case", list(_HANG_UPS))
+async def test_a_hang_up_is_named_whoever_hung_up_and_however(case, caplog):
+    msg = _server._handle_error(await _real_hang_up(case))
+    assert "(Antwort unvollständig)" in msg, msg
+    assert "andere Parameter" in msg
+    assert "Später erneut versuchen" in msg
+    for leak in (
+        "Server disconnected",
+        "peer closed",
+        "illegal",
+        "GARBAGE",
+        "Errno",
+        "reset",
+        "127.0.0.1",
+        "Unerwarteter Fehler",
+    ):
+        assert leak not in msg, f"{leak!r} reached the model"
+    assert "upstream_response_incomplete" in caplog.text
+    assert _HANG_UPS[case][4] in caplog.text
+
+
+async def test_a_proxy_hanging_up_reaches_the_model_through_a_tool():
+    """The finding of 20.12.2026: a proxy that hangs up on the CONNECT."""
+    from srgssr_mcp.tools.polis import _clear_reference_cache
+
+    server = await asyncio.start_server(_hanging_up(b"", False), "127.0.0.1", 0)
+    try:
+        _clear_reference_cache()
+        _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ip": "63.178.6.210", "resolved_at": time.monotonic()}
+        _http_mod._http_client = httpx.AsyncClient(
+            proxy=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", trust_env=False
+        )
+        result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
+    finally:
+        server.close()
+    assert isinstance(result, ToolErrorResponse)
+    assert result.error_type == "RemoteProtocolError"
+    assert "(Antwort unvollständig)" in result.message, result.message
 
 
 def test_validate_url_safe_rejects_when_any_resolved_ip_is_blocked(monkeypatch):
