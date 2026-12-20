@@ -407,13 +407,45 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     Live-Tests behalten ihn. Ohne das fielen in einer Umgebung mit
     Agent-Proxy fuenf Tests, die einen DNS-Ausfall oder eine private Adresse
     vorgeben — in der CI, die keinen Proxy hat, keiner.
-  - Offen, bewusst nicht hier: Die Docstrings in `_http.py` nennen einen
-    `PinnedDNSTransport`, der die gepruefte Adresse beim Verbindungsaufbau
-    wiederverwende; SECURITY sagt vom TTL-Cache, er schliesse das
-    TOCTOU-Fenster. Den Transport gab es nie — Commit `da43df6` (SEC-005)
-    haelt fest, dass er als Prototyp mit respx nicht vertraeglich war und
-    nicht ausgeliefert wurde. `docs/network-egress.md` beschreibt die
-    Restluecke richtig.
+  - Die falschen Angaben zu `PinnedDNSTransport` und zum TOCTOU-Fenster,
+    hier zuerst als offen notiert, sind im Eintrag darunter behoben.
+
+- **SEC-005: Das Fenster zwischen Pruefung und Verbindung ist offen, und
+  die Doku sagt das jetzt.** Code-Kommentare und SECURITY sagten, ein
+  `PinnedDNSTransport` verbinde zur geprueften Adresse bzw. der TTL-Cache
+  schliesse das TOCTOU-Fenster; `docs/network-egress.md` nannte die Luecke,
+  hielt sie aber «in der Praxis» fuer geschlossen. Den Transport gab es nie:
+  Commit `da43df6` (SEC-005, 6.5.2026) haelt fest, dass er als Prototyp mit
+  respx nicht vertraeglich war und nicht ausgeliefert wurde.
+  - Gemessen am 20.12.2026 ohne Proxy, ueber `_api_get`, mit einem
+    Resolver, der erst eine oeffentliche Adresse und dann `127.0.0.1`
+    liefert: Hatte der Schutz mit der oeffentlichen geprueft, loeste er
+    danach kein einziges Mal mehr auf. httpx loeste bei jedem der vier
+    Versuche neu auf und verband sich viermal mit `127.0.0.1`, jedes Mal
+    mit einem TLS-ClientHello. Mit `DNS_PIN_TTL_SECONDS = 0` sperrte der
+    Schutz denselben Ablauf. Ein Resolver, der dem Schutz die oeffentliche
+    und jedem Verbindungsaufbau die private Adresse gibt, kam mit und ohne
+    Cache durch.
+  - **Der Cache, der SEC-005 beheben sollte, oeffnet das Fenster fuer fuenf
+    Minuten.** Er spart die Aufloesung des Schutzes, nicht die von httpx;
+    die zweite Aufloesung, die der Audit beanstandet hatte, findet weiter
+    statt.
+  - Korrigiert: Kommentare und Docstrings in `_http.py`, die Zeile in
+    SECURITY (DE/EN), Kontrolle 3 im README (DE/EN) und der Abschnitt
+    SEC-005 in `docs/network-egress.md`, dort mit der Messung als Tabelle.
+  - Entfernt: `_resolve_pinned` mit seinem Lock und `_clear_dns_pin_cache`.
+    Keines von beiden hatte einen Aufrufer ausser einem Test;
+    `_resolve_pinned` war fuer den Transport gebaut, der nie kam. Am
+    Verhalten aendert das nichts.
+  - Neu: `test_the_address_check_and_the_connection_resolve_separately`
+    haelt die drei Zeilen der Tabelle fest. Bindet jemand die Verbindung an
+    die gepruefte Adresse oder aendert den Cache, wird er rot, und die Doku
+    muss mit.
+  - Offen, bewusst nicht hier: ob der Cache bleibt. Ohne ihn faengt der
+    Schutz ein Rebinding, das beim Pruefen schon gilt, und loest dafuer bei
+    jedem Aufruf auf. Den Wettlauf schliesst erst ein Transport, der zur
+    geprueften Adresse verbindet, oder ein Proxy wie Smokescreen. Im Audit
+    steht SEC-005 weiter auf «open».
 
 ## [2.2.0] - 2026-12-11
 

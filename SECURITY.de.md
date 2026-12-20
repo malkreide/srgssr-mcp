@@ -44,7 +44,7 @@ einzigen festen Upstream-Host — die **SRG SSR Public API V2**
 | Bereich | Kontrolle |
 |---|---|
 | Egress | HTTPS-only Code-Layer-Allowlist auf `api.srgssr.ch`; keine benutzergesteuerten URLs (SEC-004 / SEC-021) — siehe [Egress-Allowlist](README.de.md#egress-allowlist) |
-| SSRF / DNS-Rebinding | Jede aufgelöste IP wird gegen private, Loopback-, Link-Local- (inkl. `169.254.169.254`), CGNAT-, Multicast- und Reserved-Ranges geprüft — ohne Proxy; hinter `HTTPS_PROXY` löst der Proxy auf, und die Adressprüfung ist seine (Log: `ssrf_ip_check_left_to_proxy`); eine einzige, TTL-gecachte DNS-Auflösung schliesst das TOCTOU-Fenster (SEC-005) |
+| SSRF / DNS-Rebinding | Jede aufgelöste IP wird gegen private, Loopback-, Link-Local- (inkl. `169.254.169.254`), CGNAT-, Multicast- und Reserved-Ranges geprüft — ohne Proxy; hinter `HTTPS_PROXY` löst der Proxy auf, und die Adressprüfung ist seine (Log: `ssrf_ip_check_left_to_proxy`); die Verbindung löst den Namen erneut auf, und eine bestandene Prüfung gilt 5 Minuten, also bleibt ein Fenster für DNS-Rebinding (SEC-005, gemessen in [docs/network-egress.md](docs/network-egress.md#dns-rebinding-sec-005)) |
 | TLS | Zertifikatsprüfung standardmässig aktiv (httpx-Default); nie deaktiviert |
 | Binding | Standardmässig stdio-Transport; der optionale HTTP/SSE-Transport bindet über den SDK-Default und wird per expliziter Env-Var (`SRGSSR_MCP_HOST`/`PORT`) gesteuert |
 | Eingaben | Strikte Pydantic-v2-Validierung auf jedem Tool-Eingabemodell; Business Units und IDs werden vor jeder Anfrage validiert |

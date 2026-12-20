@@ -132,14 +132,18 @@ _token_lock: asyncio.Lock | None = None
 _http_client: httpx.AsyncClient | None = None
 _http_lock: asyncio.Lock | None = None
 
-# SEC-005: process-wide TTL'd DNS cache used by both _validate_url_safe (for
-# early IP-allowlist enforcement) and PinnedDNSTransport (for connect-time
-# pinning). A single source of truth eliminates the TOCTOU window where the
-# pre-flight validation and the actual TCP connect could see different IPs
-# (DNS rebinding). Five-minute TTL matches the SETTINGS_TTL_SECONDS rhythm.
+# SEC-005: process-wide record of passed IP checks. Within the TTL,
+# _validate_url_safe trusts its last check and does not resolve again. The
+# stored address is the one that was checked; nothing connects to it. httpx
+# resolves the name itself for every new connection. A transport that would
+# connect to the checked address ("PinnedDNSTransport" in earlier comments)
+# was prototyped for SEC-005 and never shipped (commit da43df6: incompatible
+# with respx). So the window between check and connect is open, and the TTL
+# widens it: measured 20.12.2026, a rebinding within five minutes of a passed
+# check reaches the rebound address (docs/network-egress.md, "DNS Rebinding
+# (SEC-005)"; tests/test_unit.py holds the table).
 DNS_PIN_TTL_SECONDS = 300.0
 _dns_pin_cache: dict[str, dict] = {}
-_dns_pin_lock: asyncio.Lock | None = None
 
 
 def _get_lock(slot: str) -> asyncio.Lock:
@@ -150,15 +154,11 @@ def _get_lock(slot: str) -> asyncio.Lock:
     loop happens to be running at import time (usually none) and break under
     pytest-asyncio which creates a fresh loop per test.
     """
-    global _token_lock, _http_lock, _dns_pin_lock
+    global _token_lock, _http_lock
     if slot == "token":
         if _token_lock is None:
             _token_lock = asyncio.Lock()
         return _token_lock
-    if slot == "dns":
-        if _dns_pin_lock is None:
-            _dns_pin_lock = asyncio.Lock()
-        return _dns_pin_lock
     if _http_lock is None:
         _http_lock = asyncio.Lock()
     return _http_lock
@@ -215,38 +215,6 @@ def _resolve_and_validate_addrinfo(hostname: str) -> str:
     return first_ip
 
 
-async def _resolve_pinned(hostname: str) -> str:
-    """Return a TTL-cached, allowlist-validated IP for ``hostname``.
-
-    SEC-005: the same cached IP is consumed by both :func:`_validate_url_safe`
-    (pre-flight) and :class:`PinnedDNSTransport` (at connect time). The
-    TOCTOU window between validation and the TCP connect collapses to a
-    single resolution.
-    """
-    now = time.monotonic()
-    cached = _dns_pin_cache.get(hostname)
-    if cached and (now - cached["resolved_at"]) < DNS_PIN_TTL_SECONDS:
-        return cached["ip"]
-
-    async with _get_lock("dns"):
-        # Re-check after acquiring the lock; another coroutine may have
-        # just populated the cache during the wait.
-        now = time.monotonic()
-        cached = _dns_pin_cache.get(hostname)
-        if cached and (now - cached["resolved_at"]) < DNS_PIN_TTL_SECONDS:
-            return cached["ip"]
-
-        ip = _resolve_and_validate_addrinfo(hostname)
-        _dns_pin_cache[hostname] = {"ip": ip, "resolved_at": now}
-        logger.debug("dns_pinned", host=hostname, ip=ip, ttl_sec=DNS_PIN_TTL_SECONDS)
-        return ip
-
-
-def _clear_dns_pin_cache() -> None:
-    """Drop all cached DNS pins. Test-only helper."""
-    _dns_pin_cache.clear()
-
-
 async def _get_http_client() -> httpx.AsyncClient:
     """Return the shared httpx.AsyncClient, creating it on first call."""
     global _http_client
@@ -266,14 +234,13 @@ async def _get_http_client() -> httpx.AsyncClient:
 
 async def close_http_client() -> None:
     """Close the shared client. Called from the MCPServer lifespan teardown."""
-    global _http_client, _http_lock, _token_lock, _dns_pin_lock
+    global _http_client, _http_lock, _token_lock
     if _http_client is not None:
         await _http_client.aclose()
         _http_client = None
     # Drop locks and DNS cache too — a follow-up event loop will get fresh ones.
     _http_lock = None
     _token_lock = None
-    _dns_pin_lock = None
     _dns_pin_cache.clear()
 
 
@@ -289,11 +256,12 @@ def _validate_url_safe(url: str) -> None:
        loopback, link-local, multicast or reserved range aborts the request.
        Only without a proxy; see below.
 
-    SEC-005: the resolved IP is also written into :data:`_dns_pin_cache` so
-    :class:`PinnedDNSTransport` reuses the same address at connect time. This
-    closes the historical TOCTOU window where validation and the actual TCP
-    connect would each call ``getaddrinfo`` and could see different IPs under
-    DNS rebinding.
+    SEC-005: a passed check is remembered in :data:`_dns_pin_cache` for
+    :data:`DNS_PIN_TTL_SECONDS`, and within that time this guard does not
+    resolve again. The connection does not use the checked address: httpx
+    resolves the name itself, once per new connection. The window between
+    check and connect that SEC-005 describes is therefore open, and the cache
+    widens it — see the comment at :data:`DNS_PIN_TTL_SECONDS`.
 
     Two outcomes besides success, and they are kept apart on purpose:
 
@@ -345,9 +313,10 @@ def _validate_url_safe(url: str) -> None:
         return
     # SEC-005: hit the TTL'd cache first. A cached entry has already passed
     # the IP-allowlist check, so we re-trust it for the rest of the TTL
-    # window — eliminating the per-request getaddrinfo call that the audit
-    # finding flagged as the duplicate-resolution problem. On a miss (or
-    # past-TTL) we resolve fresh, validate, and repopulate the cache.
+    # window. That spares this lookup, not httpx's: the second resolution the
+    # audit flagged still happens at connect time, and within the TTL this
+    # guard sees no rebinding. On a miss (or past-TTL) we resolve fresh,
+    # validate, and repopulate the cache.
     #
     # No asyncio.Lock here because _validate_url_safe is sync and runs in
     # event-loop coroutines. Concurrent first-time resolutions are benign:

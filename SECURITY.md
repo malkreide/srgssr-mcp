@@ -43,7 +43,7 @@ already in place:
 | Area | Control |
 |---|---|
 | Egress | HTTPS-only code-layer allowlist to `api.srgssr.ch`; no user-controlled URLs are constructed (SEC-004 / SEC-021) — see [Egress Allowlist](README.md#egress-allowlist) |
-| SSRF / DNS rebinding | Every resolved IP is checked against private, loopback, link-local (incl. `169.254.169.254`), CGNAT, multicast and reserved ranges — without a proxy; behind `HTTPS_PROXY` the proxy resolves and the address check is its own (log: `ssrf_ip_check_left_to_proxy`); a single shared TTL-cached DNS resolution closes the TOCTOU window (SEC-005) |
+| SSRF / DNS rebinding | Every resolved IP is checked against private, loopback, link-local (incl. `169.254.169.254`), CGNAT, multicast and reserved ranges — without a proxy; behind `HTTPS_PROXY` the proxy resolves and the address check is its own (log: `ssrf_ip_check_left_to_proxy`); the connection resolves the name again, and a passed check is trusted for 5 minutes, so a DNS-rebinding window remains (SEC-005, measured in [docs/network-egress.md](docs/network-egress.md#dns-rebinding-sec-005)) |
 | TLS | Certificate verification on by default (httpx default); never disabled |
 | Binding | stdio transport by default; the optional HTTP/SSE transport binds via the SDK default and is driven by explicit env vars (`SRGSSR_MCP_HOST`/`PORT`) |
 | Input | Pydantic v2 strict validation on every tool input model; business units and IDs validated before any request is issued |

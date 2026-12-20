@@ -3595,8 +3595,9 @@ def test_daily_briefing_extra_field_rejected():
 
 
 async def test_validate_url_safe_populates_dns_pin_cache(monkeypatch):
-    """SEC-005: validate writes the resolved IP into _dns_pin_cache so
-    subsequent code-layer reads agree on a single source of truth."""
+    """SEC-005: validate records the checked IP in _dns_pin_cache. Nothing
+    connects to it; the entry only marks the host as checked for the TTL
+    (see test_the_address_check_and_the_connection_resolve_separately)."""
     from srgssr_mcp import _http
 
     _http._dns_pin_cache.clear()
@@ -3663,32 +3664,56 @@ async def test_validate_url_safe_re_resolves_after_ttl(monkeypatch):
     _http._dns_pin_cache.clear()
 
 
-async def test_resolve_pinned_uses_cache_within_ttl(monkeypatch):
-    """SEC-005: a second call within DNS_PIN_TTL_SECONDS does NOT re-resolve."""
-    from srgssr_mcp import _http
+# SEC-005 nachgemessen (20.12.2026). Pruefung und Verbindungsaufbau loesen den
+# Namen getrennt auf; keine Verbindung benutzt die gepruefte Adresse. Ein
+# Transport, der das taete (``PinnedDNSTransport`` in frueheren Kommentaren),
+# wurde nie ausgeliefert (Commit da43df6). Der Test haelt die Tabelle in
+# docs/network-egress.md fest, Abschnitt «DNS Rebinding (SEC-005)»: Wird er rot,
+# weil jemand die Verbindung an die gepruefte Adresse bindet oder den Cache
+# aendert, gehoert die Doku mitgeaendert. Der Port in der URL fuehrt die
+# Verbindung auf einen lokalen Horcher; die Pruefung sieht nur den Host.
+@_pytest.mark.parametrize(
+    "ttl, checked_before, connects",
+    [(None, True, True), (0.0, True, False), (0.0, False, True)],
+    ids=["cache", "no-cache", "race"],
+)
+async def test_the_address_check_and_the_connection_resolve_separately(ttl, checked_before, connects, monkeypatch):
+    connections: list[bytes] = []
 
-    _http._dns_pin_cache.clear()
+    async def internal_host(reader, writer):
+        connections.append(await reader.read(5))
+        writer.close()
 
-    call_count = {"n": 0}
+    listener = await asyncio.start_server(internal_host, "127.0.0.1", 0)
+    port = listener.sockets[0].getsockname()[1]
+    answers = iter(["63.178.6.210"])  # once public, from then on loopback
+    real = _socket.getaddrinfo
 
-    def fake_getaddrinfo(*_a, **_kw):
-        call_count["n"] += 1
-        return _fake_addrinfo("8.8.8.8")
+    def rebinding_dns(host, port_, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else host
+        if name != "api.srgssr.ch":
+            return real(host, port_, *args, **kwargs)
+        ip = next(answers, "127.0.0.1")
+        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, port_ or 0))]
 
-    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", fake_getaddrinfo)
-
-    ip1 = await _http._resolve_pinned("api.srgssr.ch")
-    ip2 = await _http._resolve_pinned("api.srgssr.ch")
-    assert ip1 == ip2 == "8.8.8.8"
-    assert call_count["n"] == 1, "second call must hit the TTL cache, not getaddrinfo"
-
-    # After ageing the cache entry past the TTL, a fresh resolution must happen.
-    _http._dns_pin_cache["api.srgssr.ch"]["resolved_at"] -= _http.DNS_PIN_TTL_SECONDS + 1
-    ip3 = await _http._resolve_pinned("api.srgssr.ch")
-    assert ip3 == "8.8.8.8"
-    assert call_count["n"] == 2, "post-TTL call must trigger a fresh getaddrinfo"
-
-    _http._dns_pin_cache.clear()
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", rebinding_dns)
+    if ttl is not None:
+        monkeypatch.setattr(_http_mod, "DNS_PIN_TTL_SECONDS", ttl)
+    url = f"https://api.srgssr.ch:{port}/polis-api/v2/votations"
+    if checked_before:
+        _server._validate_url_safe(url)
+        assert _http_mod._dns_pin_cache["api.srgssr.ch"]["ip"] == "63.178.6.210"
+    try:
+        with _pytest.raises(httpx.ConnectError if connects else _http_mod.BlockedAddressError):
+            await _http_mod._api_get(url)
+    finally:
+        listener.close()
+        await listener.wait_closed()
+    if connects:
+        assert connections, "the connection went to the address the check never saw"
+        assert all(first.startswith(b"\x16\x03") for first in connections)  # a TLS ClientHello each
+    else:
+        assert connections == []
 
 
 async def test_shared_http_client_is_reused_across_calls():

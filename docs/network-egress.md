@@ -150,23 +150,53 @@ $ curl -v http://169.254.169.254/latest/meta-data/
 ## DNS Rebinding (SEC-005)
 
 `_validate_url_safe` resolves the URL hostname and rejects any IP that
-falls in `_BLOCKED_IP_NETWORKS`. The resolved IP is cached for **5
-minutes** (`DNS_PIN_TTL_SECONDS`) so subsequent validate calls on the
-same hostname reuse the same allowlisted IP — eliminating the duplicate
-DNS resolution that previously happened on every tool call.
+falls in `_BLOCKED_IP_NETWORKS`. A passed check is remembered for **5
+minutes** (`DNS_PIN_TTL_SECONDS`); within that time the guard does not
+resolve again.
 
-The residual TOCTOU window is between this in-process cache and httpx's
-own DNS resolution at TCP-connect time. In practice this gap is closed
-by:
+**No connection uses the checked address.** httpx resolves the name
+itself, once per new connection, every retry included. A transport that
+would connect to the checked address (`PinnedDNSTransport` in earlier
+code comments) was prototyped for SEC-005 but never shipped: commit
+`da43df6` records that it was incompatible with respx. Until 20.12.2026
+this page, `SECURITY.md` and the code comments said the window was
+closed. It is not.
 
-- **OS-level DNS cache** (typically 30 s+) — both layers see the same IP.
-- **HTTP keepalive on the shared httpx client** (`SDK-001`) — DNS happens
-  once per connection, and connections are reused across tool calls.
+Measured 20.12.2026 without a proxy, through `_api_get`, with a
+resolver that answers first with a public address and then with
+`127.0.0.1`, where a listener counts connections:
 
-For deployments where this layered defence is not enough — multi-tenant
-clouds, less-trusted DNS resolvers, or scopes beyond a single
-SRG-controlled host — close the gap completely with a **network-layer
-egress proxy** that performs DNS resolution and pinning itself:
+| Sequence | Guard resolves | httpx resolves | Connections to `127.0.0.1` | Model sees |
+|---|---|---|---|---|
+| guard checks (public), then rebinding; cache as shipped (300 s) | 0× | 4× → `127.0.0.1`, one per attempt | 4, each opening with a TLS ClientHello | «… (Verbindungsaufbau fehlgeschlagen) …» |
+| same sequence, cache off (`DNS_PIN_TTL_SECONDS = 0`) | 1× → `127.0.0.1`, blocked | — | 0 | «Konfigurationsfehler: Der SSRF-Schutz hat die Anfrage gestoppt …» |
+| the guard's lookup gets the public address, every later one `127.0.0.1`; cache on or off | 1× | 4× → `127.0.0.1` | 4 | «… (Verbindungsaufbau fehlgeschlagen) …» |
+
+So the cache widens the window: one public answer buys five minutes in
+which every new connection goes wherever DNS points. Without the cache,
+the guard catches a rebinding that is already in effect when it looks,
+but not a resolver that answers the guard and the connection
+differently. `test_the_address_check_and_the_connection_resolve_separately`
+in `tests/test_unit.py` holds the three rows; if it goes red, change
+this table with it.
+
+What narrows the window, short of a proxy:
+
+- **HTTP keepalive on the shared httpx client** (`SDK-001`) — a pooled
+  connection is not resolved again.
+- **TLS** — the client verifies the certificate for `api.srgssr.ch`. An
+  internal host reached this way gets a handshake; the request itself
+  reaches only a host that presents a certificate for `api.srgssr.ch`
+  from a CA the client trusts (measured for the proxy case below).
+- **An OS-level DNS cache**, where one runs (nscd, systemd-resolved), can
+  make both lookups see the same answer, but only for the record's TTL,
+  and whoever controls the answer also sets the TTL. glibc alone caches
+  nothing. Not measured here.
+
+For deployments where this is not enough — multi-tenant clouds,
+less-trusted DNS resolvers, or scopes beyond a single SRG-controlled
+host — close the gap with a **network-layer egress proxy** that performs
+DNS resolution and pinning itself:
 
 ```
 +--------------+    HTTPS_PROXY=http://smokescreen:4750
@@ -234,7 +264,7 @@ What follows for operators:
 
 ## References
 
-- Code-layer allowlist: [`src/srgssr_mcp/_http.py`](../src/srgssr_mcp/_http.py) (`ALLOWED_HOSTS`, `_validate_url_safe`, `_resolve_pinned`)
+- Code-layer allowlist: [`src/srgssr_mcp/_http.py`](../src/srgssr_mcp/_http.py) (`ALLOWED_HOSTS`, `_validate_url_safe`, `DNS_PIN_TTL_SECONDS`)
 - Findings: [`audits/2026-04-30-srgssr-mcp/findings/SEC-004-ssrf-prevention.md`](../audits/2026-04-30-srgssr-mcp/findings/SEC-004-ssrf-prevention.md), [`audits/2026-04-30-srgssr-mcp/findings/SEC-021-egress-allowlist.md`](../audits/2026-04-30-srgssr-mcp/findings/SEC-021-egress-allowlist.md)
 - SEC-005 audit finding: [`audits/2026-05-05T041445-Z-srgssr-mcp/findings/SEC-005-dns-rebinding-toctou.md`](../audits/2026-05-05T041445-Z-srgssr-mcp/findings/SEC-005-dns-rebinding-toctou.md)
 - [Stripe Smokescreen](https://github.com/stripe/smokescreen) — egress proxy with built-in DNS pinning
