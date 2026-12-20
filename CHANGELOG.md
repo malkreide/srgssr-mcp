@@ -207,16 +207,14 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     Verbindungsabbaus eine klare Meldung oder «Unerwarteter Fehler». Beide
     Typen werden deshalb abgebildet — wie schon `SSLEOFError` und
     `ConnectionResetError` im Eintrag zum Verbindungsaufbau.
-  - Eine Antwort, die gar kein HTTP ist, kommt in beiden Faellen als
-    `RemoteProtocolError` («illegal status line: …») und bekommt dieselbe
-    Meldung: «Fehler: Auf die Anfrage an SRG SSR kam keine vollständige
-    Antwort (Antwort unvollständig) — die Verbindung endete mitten im
-    Austausch, oder was ankam, war kein lesbares HTTP. Wer aufgelegt hat,
-    SRG SSR oder ein Netzelement dazwischen, ist von hier aus nicht zu
-    sehen. … Später erneut versuchen.» Was das Modell tun kann, ist in
-    beiden Faellen dasselbe; die Unterscheidung steht im Log
-    (`upstream_response_incomplete`, mit Typ und Text der innersten
-    Exception).
+  - Die Meldung: «Fehler: Auf die Anfrage an SRG SSR kam keine
+    vollständige Antwort (Antwort unvollständig) — die Verbindung endete
+    mitten im Austausch. Wer aufgelegt hat, SRG SSR oder ein Netzelement
+    dazwischen, ist von hier aus nicht zu sehen. … Später erneut
+    versuchen.» Typ und Text der innersten Exception stehen im Log
+    (`upstream_response_incomplete`). Eine Antwort, die gar kein HTTP ist,
+    lief hier zuerst mit; sie hat inzwischen eine eigene Meldung (unter
+    «Geändert»).
   - Bewusst nicht «keine Anfrage gesendet»: Die Anfrage kann hinausgegangen
     sein. Und nicht «SRG SSR hat …»: Wer aufgelegt hat, sagt der Fehler
     nicht.
@@ -238,9 +236,8 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     Transportpuffer, erst das Lesen meldet den Abbruch (gemessen mit 16 MB).
     `httpx.WriteError` bleibt deshalb unabgebildet; ein Test haelt die Kette
     fest und faellt, sobald er doch ankommt.
-  - Offen: Eine Antwort, die kein HTTP ist, wird wiederholt, obwohl sie wohl
-    beim naechsten Mal gleich aussieht; vom Abbruch unterscheiden liesse sie
-    sich nur am Text von h11.
+  - Eine Antwort, die kein HTTP ist, wurde wiederholt, obwohl sie wohl beim
+    naechsten Mal gleich aussieht; behoben unter «Geändert».
 
 ### Geändert
 
@@ -281,6 +278,44 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     gegen die Wiederholung dort gelten zwei hier nicht: anyio loest ueber
     `loop.getaddrinfo` in einem Worker-Thread auf, nicht im Event-Loop, und
     die Aufloesung laeuft innerhalb von `asyncio.timeout`, also im Budget.
+
+- **Eine Antwort, die kein HTTP ist, wird nicht mehr wiederholt und heisst
+  nicht mehr «unvollständig».** Kam etwas zurueck, das h11 nicht als HTTP
+  lesen kann, lief das als Abbruch: «(Antwort unvollständig) … Später erneut
+  versuchen», und `_request_with_retry` schickte es durch die ganze Leiter.
+  Gemessen am 20.12.2026 gegen eine lokale Gegenstelle, mit echten
+  Wartezeiten: 4 Verbindungen und 10,2 bis 20,2 s je Aufruf (neun Laeufe:
+  Textmuell, HTTP/2-Frame, kaputte Kopfzeile), fuer eine Antwort, die beim
+  naechsten Mal wohl gleich aussieht. Nachher: 1 Verbindung, unter 0,1 s.
+  - Neue Meldung: «Fehler: Auf die Anfrage an SRG SSR kam etwas zurück, das
+    sich nicht als HTTP lesen lässt (Antwort kein HTTP). Wer es geschickt
+    hat, SRG SSR oder ein Netzelement dazwischen, ist von hier aus nicht zu
+    sehen. Ein sofortiger neuer Versuch ändert daran voraussichtlich
+    nichts.» Der Text von h11 steht im Log (`upstream_response_not_http`).
+  - Erkannt wird der Fall am Text der innersten Exception, die aus h11
+    stammen muss. Zwoelf Texte sind gemessen, jeder mit einer echten Kette
+    in einem Test: «illegal status line», «illegal request line» (ein
+    HTTP/2-Frame von einem Server, der ALPN uebergeht), «illegal header
+    line», «illegal chunk header», «malformed chunk footer», «no response
+    line received», «continuation line at start of headers», «Receive buffer
+    too long» (Kopf ueber 100 KB), «bad Content-Length», «conflicting
+    Content-Length headers», «Only Transfer-Encoding: chunked is supported»,
+    «multiple Transfer-Encoding headers». Dazu ein Proxy, der den `CONNECT`
+    so beantwortet.
+  - Bewusst eine Liste des Bekannten und nicht «jeder h11-Text ausser den
+    Abbruechen»: Ein abgeschnittener Rumpf kommt ebenfalls aus h11 («peer
+    closed connection …») und bleibt wiederholt; ein Text, den eine spaetere
+    h11-Version dazunimmt, faellt auf den Abbruch zurueck — wiederholt, wie
+    zuvor — statt einen Abbruch zur Absage zu machen.
+  - Anders als ein abgelehntes Zertifikat ist das wahrscheinlich, nicht
+    sicher: Ein Pool mit einem kaputten Backend koennte die naechste
+    Verbindung richtig beantworten. Der Tausch ist bewusst gemacht.
+  - Grenze: Schickt die Gegenseite eine einzelne Zeile ohne HTTP und legt
+    dann auf (gemessen mit einem SSH-Banner), meldet httpcore «Server
+    disconnected without sending a response.» — vom Abbruch nicht zu
+    unterscheiden. Das bleibt «unvollständig» und wird wiederholt.
+  - `scripts/classify_live_run.py` schreibt dafuer «keine Antwort in HTTP»
+    bzw. «Antwort kein HTTP», mit «ueber das Schema sagt dieser Lauf nichts».
 
 ## [2.2.0] - 2026-12-11
 
