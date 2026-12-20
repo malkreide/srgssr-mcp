@@ -113,3 +113,26 @@ def _no_sleep(request, monkeypatch):
 def real_sleep():
     """The unpatched ``asyncio.sleep``, for tests that reason about real time."""
     return _REAL_SLEEP
+
+
+# Kein Proxy aus der Umgebung des Rechners (20.12.2026).
+#
+# Der geteilte Client folgt ``HTTPS_PROXY`` und ``NO_PROXY``, und seit der
+# SSRF-Schutz hinter einem Proxy keine Adresse mehr prueft, haengt auch der
+# Schutz daran. Ein Test, der einen DNS-Ausfall oder eine private Adresse
+# vorgibt, prueft dann auf einem Rechner hinter einem Firmenproxy etwas
+# anderes als in der CI: Gemessen in einer Umgebung mit Agent-Proxy fielen
+# fuenf solche Tests, ohne Proxy-Variablen keiner. Wer einen Proxy braucht,
+# setzt ihn im Test selbst. Live-Tests behalten die Umgebung — sie sprechen mit
+# der echten Quelle, und dorthin fuehrt unter Umstaenden nur der Proxy.
+_PROXY_VARIABLES = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
+
+
+@pytest.fixture(autouse=True)
+def _no_proxy_from_the_environment(request, monkeypatch):
+    """Unit tests see the proxy their test sets, and no other — as in CI."""
+    if "live" in request.keywords:
+        return
+    for name in _PROXY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.lower(), raising=False)

@@ -184,7 +184,46 @@ egress proxy** that performs DNS resolution and pinning itself:
 
 The application sets `HTTPS_PROXY` and stays unaware of the pinning;
 Smokescreen does the single resolution + IP-block enforcement at the
-proxy level so DNS rebinding cannot bypass the in-process check.
+proxy level.
+
+**Behind a proxy, the in-process IP check is skipped.** The proxy
+resolves the name with its own resolver; no lookup on the server's
+machine takes part in the connection, so a local check would examine an
+address nothing uses. Measured 20.12.2026 behind a real proxy: with the
+pin cache warm, a request reached SRG SSR without a single local lookup;
+with it cold and a local resolver that does not know `api.srgssr.ch` —
+common where only the proxy resolves external names — the guard stopped
+every request before the proxy was asked. `_validate_url_safe` therefore
+asks the server's HTTP client whether it routes the URL through a proxy
+(`HTTPS_PROXY`, minus `NO_PROXY`) and, if so, checks scheme and allowlist
+only. The log records this once per client:
+
+```json
+{"host": "api.srgssr.ch", "event": "ssrf_ip_check_left_to_proxy", "level": "info", "logger": "mcp.srgssr.http", "timestamp": "2026-12-20T15:38:25.626992Z"}
+```
+
+What follows for operators:
+
+- **With Smokescreen** (or any proxy that enforces an IP blocklist),
+  nothing is lost: the check sits where the connection is made.
+- **With a generic forward proxy** that does not block private ranges,
+  no component blocks them any more. The in-process check never bound
+  such a proxy's own resolution, but where both resolvers share an
+  upstream it was at least an indication. What still stands between a
+  wrong address and the request is TLS: the client verifies the
+  certificate for `api.srgssr.ch` inside the tunnel. Measured 20.12.2026
+  with a proxy that tunnels `CONNECT api.srgssr.ch:443` to a local TLS
+  host: with a self-signed certificate, and with one from a trusted CA
+  for another name, that host saw one handshake attempt and no HTTP byte;
+  the model got «(TLS-Aufbau fehlgeschlagen)», and nothing was retried.
+  The control run, with a certificate for `api.srgssr.ch` from a CA the
+  client trusts, delivered the whole request to that host, bearer token
+  included. So the line holds exactly as far as the trust store: a host
+  that can present a valid certificate for `api.srgssr.ch` gets
+  everything. If that is not enough for your threat model, use a proxy
+  that enforces the blocklist.
+- **`NO_PROXY` exempting `api.srgssr.ch`** sends the request direct, and
+  the in-process check applies as without a proxy.
 
 ## Maintenance
 
