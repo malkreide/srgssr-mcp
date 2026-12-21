@@ -38,6 +38,11 @@ dependencies = [
     # the newer revision. Not a break, but not a protocol no-op either.
     "mcp[cli]>=2.0.0,<3",
     "httpx>=0.27.0",
+    # Imported directly since SEC-005 pinning (21.12.2026): _http.py gives the
+    # shared client's connection pool its own network backend. That reaches
+    # into httpcore internals read for 1.0.9; the `<2` cap makes a major bump
+    # a decision, as for mcp above.
+    "httpcore>=1.0.0,<2",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
     "structlog>=24.1.0,<27",

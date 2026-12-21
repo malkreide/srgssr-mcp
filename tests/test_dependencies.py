@@ -205,7 +205,7 @@ def test_the_mcp_sdk_is_declared_because_it_is_imported():
     assert "mcp" in _declared_dependencies()
 
 
-@pytest.mark.parametrize("name", ["httpx", "pydantic", "pydantic_settings", "structlog"])
+@pytest.mark.parametrize("name", ["httpx", "httpcore", "pydantic", "pydantic_settings", "structlog"])
 def test_runtime_imports_are_all_declared(name: str):
     """The other direction, for the dependencies this server really uses.
 

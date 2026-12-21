@@ -10,10 +10,12 @@ import socket
 import ssl
 import time
 import unicodedata
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
+import httpcore
 import httpx
 
 from srgssr_mcp import __version__
@@ -132,16 +134,18 @@ _token_lock: asyncio.Lock | None = None
 _http_client: httpx.AsyncClient | None = None
 _http_lock: asyncio.Lock | None = None
 
-# SEC-005: process-wide record of passed IP checks. Within the TTL,
-# _validate_url_safe trusts its last check and does not resolve again. The
-# stored address is the one that was checked; nothing connects to it. httpx
-# resolves the name itself for every new connection. A transport that would
-# connect to the checked address ("PinnedDNSTransport" in earlier comments)
-# was prototyped for SEC-005 and never shipped (commit da43df6: incompatible
-# with respx). So the window between check and connect is open, and the TTL
-# widens it: measured 20.12.2026, a rebinding within five minutes of a passed
-# check reaches the rebound address (docs/network-egress.md, "DNS Rebinding
-# (SEC-005)"; tests/test_unit.py holds the table).
+# SEC-005: process-wide record of passed IP checks, and the addresses
+# connections go to. _validate_url_safe stores every address a host resolved
+# to once all of them passed; within the TTL it does not resolve again, and
+# _PinnedBackend connects to the stored addresses instead of letting httpx
+# resolve the name a second time. What the guard checked is what the
+# connection uses (docs/network-egress.md, "DNS Rebinding (SEC-005)";
+# tests/test_unit.py holds the table). Until 21.12.2026 nothing connected to
+# them: httpx resolved for every new connection, and a rebinding within five
+# minutes of a passed check reached the rebound address (measured 20.12.2026).
+# A transport for this ("PinnedDNSTransport" in earlier comments) was
+# prototyped and never shipped (commit da43df6: incompatible with respx);
+# the network backend sits below the layer respx replaces.
 DNS_PIN_TTL_SECONDS = 300.0
 _dns_pin_cache: dict[str, dict] = {}
 
@@ -164,14 +168,16 @@ def _get_lock(slot: str) -> asyncio.Lock:
     return _http_lock
 
 
-def _resolve_and_validate_addrinfo(hostname: str) -> str:
-    """Resolve ``hostname`` once and return the first non-blocked IP.
+def _resolve_and_validate_addrinfo(hostname: str) -> tuple[str, ...]:
+    """Resolve ``hostname`` once and return its addresses if all pass.
 
-    Synchronous because :func:`socket.getaddrinfo` is synchronous; the caller
-    is expected to either run inside an async context (and accept the brief
-    blocking call) or wrap it in :func:`asyncio.to_thread`. The blocking time
-    is dominated by the OS DNS resolver, which is typically <1 ms on a warm
-    cache.
+    In the resolver's order, each once; connections try them in that order.
+
+    Synchronous because :func:`socket.getaddrinfo` is synchronous. The guard
+    calls it on the event loop, a pinned connection in a worker thread
+    (:func:`_checked_addresses`). The blocking time is the OS resolver's:
+    0.81 ms median over 600 single lookups on 21.12.2026, but two seconds
+    where a throttling resolver times out (docs/network-egress.md).
 
     Raises :class:`BlockedAddressError` (a :class:`ValueError`) if any
     resolved IP is in the SSRF blocklist; this preserves the defense against
@@ -197,7 +203,7 @@ def _resolve_and_validate_addrinfo(hostname: str) -> str:
         logger.warning("dns_resolution_failed", host=hostname, errno=None, detail="no addresses returned")
         raise NameResolutionError(hostname)
 
-    first_ip: str | None = None
+    addresses: list[str] = []
     for info in addr_infos:
         ip_str = info[4][0]
         ip = ipaddress.ip_address(ip_str)
@@ -209,10 +215,126 @@ def _resolve_and_validate_addrinfo(hostname: str) -> str:
                 # this line is the only place it is written down.
                 logger.error("ssrf_blocked_address", host=hostname, ip=str(ip), blocked_range=str(blocked))
                 raise BlockedAddressError(hostname, ip, blocked)
-        if first_ip is None:
-            first_ip = ip_str
-    assert first_ip is not None
-    return first_ip
+        if ip_str not in addresses:
+            addresses.append(ip_str)
+    return tuple(addresses)
+
+
+async def _checked_addresses(host: str) -> tuple[str, ...]:
+    """The addresses a connection to ``host`` may use: checked, and fresh.
+
+    Within :data:`DNS_PIN_TTL_SECONDS`, the ones the last check stored —
+    normally :func:`_validate_url_safe`'s, made just before the request.
+    Otherwise this resolves and checks itself, in a worker thread rather than
+    on the event loop where the guard's lookup runs, and stores the result. A
+    blocked address raises :class:`BlockedAddressError`, as in the guard, and
+    nothing connects. A name that does not resolve becomes httpcore's
+    ConnectError with the gaierror in its chain — what anyio raised when httpx
+    resolved the name itself, so message and retry stay as they were (see
+    :func:`_request_with_retry`).
+    """
+    now = time.monotonic()
+    cached = _dns_pin_cache.get(host)
+    if cached and (now - cached["resolved_at"]) < DNS_PIN_TTL_SECONDS:
+        return cached["ips"]
+    try:
+        ips = await asyncio.to_thread(_resolve_and_validate_addrinfo, host)
+    except NameResolutionError as e:
+        raise httpcore.ConnectError(str(e.__cause__ or e)) from e
+    _dns_pin_cache[host] = {"ips": ips, "resolved_at": now}
+    return ips
+
+
+class _PinnedBackend(httpcore.AsyncNetworkBackend):
+    """SEC-005: open TCP connections to checked addresses only.
+
+    httpcore asks its network backend for a stream to the URL's host and
+    port; the stock backend resolves the host itself, a second time after the
+    SSRF guard. This one takes the addresses from :func:`_checked_addresses`
+    and hands them, in order, to the stock backend until one connects, within
+    the one connect timeout httpcore gives — as anyio does for a name with
+    several addresses, if without its head start for IPv6. TLS is untouched:
+    httpcore verifies the certificate against the URL's host, not against the
+    address (``server_hostname``, read in httpcore 1.0.9).
+
+    Only the shared client's direct connections come here. A proxied request
+    connects to the proxy through the proxy transport's own pool, and the
+    proxy resolves the name (see :func:`_validate_url_safe`).
+    """
+
+    def __init__(self, inner: httpcore.AsyncNetworkBackend) -> None:
+        self._inner = inner
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        addresses = await _checked_addresses(host)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        failures: list[Exception] = []
+        for address in addresses:
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                break
+            try:
+                return await self._inner.connect_tcp(
+                    address, port, timeout=remaining, local_address=local_address, socket_options=socket_options
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
+                failures.append(e)
+        if not failures:
+            raise httpcore.ConnectTimeout("connect timed out before the first checked address")
+        if len(failures) == 1:
+            raise failures[0]
+        # Several addresses, all failed: one group with the socket error of
+        # each attempt, hung on as __context__ — httpcore's pool re-raises
+        # "from None", which clears __cause__ (see _exception_chain).
+        try:
+            raise BaseExceptionGroup("all connection attempts failed", [_exception_chain(f)[-1] for f in failures])
+        except BaseExceptionGroup:
+            raise httpcore.ConnectError(f"All connection attempts failed ({len(failures)} addresses)") from None
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return await self._inner.connect_unix_socket(path, timeout=timeout, socket_options=socket_options)
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def _pin_direct_connections(client: httpx.AsyncClient) -> None:
+    """Route ``client``'s direct connections through :class:`_PinnedBackend`.
+
+    httpx offers no public way to give its default transport a network
+    backend: ``AsyncHTTPTransport`` takes none, and a transport handed to the
+    client switches off HTTPS_PROXY and NO_PROXY from the environment
+    (``allow_env_proxies = trust_env and transport is None``, httpx 0.29.0).
+    So this reaches into the pool httpx built: private API on two levels,
+    ``client._transport._pool`` in httpx and ``_network_backend`` in httpcore
+    (read 21.12.2026, httpx 0.29.0, httpcore 1.0.9) — like
+    :func:`_routes_through_proxy`. The pool hands its backend to each new
+    connection, and there are none yet.
+
+    It raises rather than leave the client unpinned: a server that connects
+    wherever DNS points, while this module says it does not, is the state
+    SEC-005 was about. Should httpx move these internals, every request fails
+    with this error, and tests/test_unit.py goes red first.
+    """
+    pool = getattr(getattr(client, "_transport", None), "_pool", None)
+    if type(pool) is not httpcore.AsyncConnectionPool or not hasattr(pool, "_network_backend"):
+        raise RuntimeError(
+            "SEC-005: cannot pin connections to checked addresses — httpx's default "
+            "transport is not built as read for httpx 0.29.0 / httpcore 1.0.9"
+        )
+    pool._network_backend = _PinnedBackend(pool._network_backend)
 
 
 async def _get_http_client() -> httpx.AsyncClient:
@@ -221,7 +343,13 @@ async def _get_http_client() -> httpx.AsyncClient:
     if _http_client is None:
         async with _get_lock("http"):
             if _http_client is None:
-                _http_client = httpx.AsyncClient(timeout=TIMEOUT)
+                client = httpx.AsyncClient(timeout=TIMEOUT)
+                try:
+                    _pin_direct_connections(client)
+                except RuntimeError:
+                    await client.aclose()
+                    raise
+                _http_client = client
                 # Once per client: its routing does not change while it lives.
                 # Behind a proxy the SSRF guard checks no address (see
                 # _validate_url_safe), and an operator should not have to
@@ -257,11 +385,13 @@ def _validate_url_safe(url: str) -> None:
        Only without a proxy; see below.
 
     SEC-005: a passed check is remembered in :data:`_dns_pin_cache` for
-    :data:`DNS_PIN_TTL_SECONDS`, and within that time this guard does not
-    resolve again. The connection does not use the checked address: httpx
-    resolves the name itself, once per new connection. The window between
-    check and connect that SEC-005 describes is therefore open, and the cache
-    widens it — see the comment at :data:`DNS_PIN_TTL_SECONDS`.
+    :data:`DNS_PIN_TTL_SECONDS`, with every address it passed, and within that
+    time this guard does not resolve again. The connection uses those
+    addresses (:class:`_PinnedBackend`); httpx does not resolve the name a
+    second time. If the entry is stale when the connection opens, the
+    connection resolves and checks for itself. So no connection goes to an
+    address that was not checked. Until 21.12.2026 httpx resolved for every
+    new connection, and the window between check and connect stood open.
 
     Two outcomes besides success, and they are kept apart on purpose:
 
@@ -312,22 +442,20 @@ def _validate_url_safe(url: str) -> None:
     if _routes_through_proxy(url):
         return
     # SEC-005: hit the TTL'd cache first. A cached entry has already passed
-    # the IP-allowlist check, so we re-trust it for the rest of the TTL
-    # window. That spares this lookup, not httpx's: the second resolution the
-    # audit flagged still happens at connect time, and within the TTL this
-    # guard sees no rebinding. On a miss (or past-TTL) we resolve fresh,
-    # validate, and repopulate the cache.
+    # the IP-allowlist check, and connections go to its addresses
+    # (_PinnedBackend), so within the TTL there is nothing new to check. On a
+    # miss (or past-TTL) we resolve fresh, validate, and repopulate the cache.
     #
     # No asyncio.Lock here because _validate_url_safe is sync and runs in
     # event-loop coroutines. Concurrent first-time resolutions are benign:
-    # both will produce the same IP from the same OS DNS layer, both will
-    # validate it against _BLOCKED_IP_NETWORKS, and the last write wins.
+    # each validates what it got against _BLOCKED_IP_NETWORKS, and the last
+    # write wins.
     now = time.monotonic()
     cached = _dns_pin_cache.get(hostname)
     if cached and (now - cached["resolved_at"]) < DNS_PIN_TTL_SECONDS:
         return
-    ip = _resolve_and_validate_addrinfo(hostname)
-    _dns_pin_cache[hostname] = {"ip": ip, "resolved_at": now}
+    ips = _resolve_and_validate_addrinfo(hostname)
+    _dns_pin_cache[hostname] = {"ips": ips, "resolved_at": now}
 
 
 def parse_retry_after(resp: httpx.Response | None) -> float | None:
@@ -412,14 +540,16 @@ async def _request_with_retry(
     budget; that is a change of its own. Until then the message tells the
     caller to try again later.
 
-    A DNS failure *inside* httpx is a different path: the pin cache is warm,
-    a new connection is opened, the resolver fails there. httpx raises
-    :class:`httpx.ConnectError`, and that is retried like any network error.
-    The caller sees the same message either way (:func:`_handle_error`); only
-    the retry differs, and on purpose: two of the three reasons above do not
-    hold there. anyio resolves through ``loop.getaddrinfo``, in a worker
-    thread rather than on the loop (anyio 4.15.1, read 20.12.2026), and the
-    lookup runs inside :func:`asyncio.timeout`, so inside the budget.
+    A DNS failure *at connect* is a different path: the check has gone
+    stale by the time a new connection opens, the connection resolves for
+    itself (:func:`_checked_addresses`), and the resolver fails there. httpx
+    raises :class:`httpx.ConnectError`, and that is retried like any network
+    error. The caller sees the same message either way
+    (:func:`_handle_error`); only the retry differs, and on purpose: two of
+    the three reasons above do not hold there. That lookup runs in a worker
+    thread rather than on the loop, and inside :func:`asyncio.timeout`, so
+    inside the budget. Until 21.12.2026 httpx made it, through anyio's
+    ``loop.getaddrinfo``, on the same terms.
 
     A TLS failure is not retried (20.12.2026): a certificate that is not
     accepted, or a peer that speaks no TLS, gives the same answer to every
@@ -775,8 +905,9 @@ UPSTREAM_UNAVAILABLE_STATUSES = frozenset({502, 503, 504})
 # No request went out, so SRG SSR said nothing about its service — the message
 # must not read like the 503 one ("SRG SSR meldet …"). "Von hier aus" is as far
 # as the fact goes: the name did not resolve on this machine. One wording for
-# both places the lookup can fail: in the SSRF guard (cold pin cache) and in
-# httpx (warm pin cache, new connection). Same outage, same message.
+# both places the lookup can fail: in the SSRF guard, and when a connection
+# opens after the check has gone stale (_checked_addresses). Same outage, same
+# message.
 # scripts/classify_live_run.py reads "(Namensauflösung fehlgeschlagen)".
 _DNS_FAILURE_MESSAGE = (
     "Fehler: Der Server von SRG SSR ist von hier aus nicht erreichbar "

@@ -151,91 +151,99 @@ $ curl -v http://169.254.169.254/latest/meta-data/
 
 `_validate_url_safe` resolves the URL hostname and rejects any IP that
 falls in `_BLOCKED_IP_NETWORKS`. A passed check is remembered for **5
-minutes** (`DNS_PIN_TTL_SECONDS`); within that time the guard does not
-resolve again.
+minutes** (`DNS_PIN_TTL_SECONDS`), with every address it passed; within
+that time the guard does not resolve again.
 
-**No connection uses the checked address.** httpx resolves the name
-itself, once per new connection, every retry included. A transport that
-would connect to the checked address (`PinnedDNSTransport` in earlier
-code comments) was prototyped for SEC-005 but never shipped: commit
-`da43df6` records that it was incompatible with respx. Until 20.12.2026
-this page, `SECURITY.md` and the code comments said the window was
-closed. It is not.
+**Connections go to the checked addresses** (since 21.12.2026). The shared
+client's direct connections open through `_PinnedBackend`, which takes the
+addresses from that record and tries them in the resolver's order; httpx
+does not resolve the name a second time. If the record is stale when a
+connection opens, the connection resolves and checks for itself, in a
+worker thread, and stores what it checked. So no direct connection goes to
+an address that was not checked, whether or not the guard ran before it.
+TLS is unchanged: the certificate is verified against `api.srgssr.ch`, not
+against the address.
 
-Measured 20.12.2026 without a proxy, through `_api_get`, with a
-resolver that answers first with a public address and then with
-`127.0.0.1`, where a listener counts connections:
+Until 21.12.2026 httpx resolved the name itself, once per new connection,
+and the window between check and connect stood open: until 20.12.2026
+while this page, `SECURITY.md` and the code comments called it closed, then
+as an accepted risk. A transport that would have connected to the checked
+address (`PinnedDNSTransport` in earlier code comments) was prototyped and
+never shipped; commit `da43df6` records that it was incompatible with
+respx. The pin sits one layer lower, in httpcore's network backend, below
+the transport respx replaces.
 
-| Sequence | Guard resolves | httpx resolves | Connections to `127.0.0.1` | Model sees |
-|---|---|---|---|---|
-| guard checks (public), then rebinding; cache as shipped (300 s) | 0× | 4× → `127.0.0.1`, one per attempt | 4, each opening with a TLS ClientHello | «… (Verbindungsaufbau fehlgeschlagen) …» |
-| same sequence, cache off (`DNS_PIN_TTL_SECONDS = 0`) | 1× → `127.0.0.1`, blocked | — | 0 | «Konfigurationsfehler: Der SSRF-Schutz hat die Anfrage gestoppt …» |
-| the guard's lookup gets the public address, every later one `127.0.0.1`; cache on or off | 1× | 4× → `127.0.0.1` | 4 | «… (Verbindungsaufbau fehlgeschlagen) …» |
+Measured 21.12.2026 without a proxy, through `_api_get`, one attempt per
+request, with the same probe against the code before and after the pin: a
+resolver that answers with the public address of `api.srgssr.ch`
+(`18.184.194.200`) and then with `127.0.0.1`, where a listener counts
+connections:
 
-So the cache widens the window: one public answer buys five minutes in
-which every new connection goes wherever DNS points. Without the cache,
-the guard catches a rebinding that is already in effect when it looks,
-but not a resolver that answers the guard and the connection
-differently. `test_the_address_check_and_the_connection_resolve_separately`
-in `tests/test_unit.py` holds the three rows; if it goes red, change
-this table with it.
-
-### Why the check cache stays
-
-Removing the cache was prepared on 21.12.2026 and dropped after measuring
-what it costs. It would have bought little. Whoever controls the answers
-for `api.srgssr.ch` answers the check with a public address and the
-connection with a private one — the third row above, which the cache does
-not touch. Classic DNS rebinding needs control of the domain, and that lies
-with SRG SSR. What removal would catch is an address that is private when
-the guard looks and was public on a check less than five minutes earlier.
-Even then the request reaches that host only if it presents a valid
-certificate for `api.srgssr.ch`; otherwise it gets a handshake attempt and
-no HTTP byte (measured for the proxy case below).
-
-The cost, measured 21.12.2026 in a cloud container whose resolver
-(`options timeout:2 attempts:3`, no local cache) throttles lookups that come
-in quick succession: back to back, roughly every 51st lookup timed out and
-was answered on the retry two seconds later; 50 ms apart, none of 540. A
-listing without a letter filter makes 27 requests, and httpx resolves once
-for each new connection:
-
-| `srgssr_video_get_shows` without a letter filter, 10 calls 1 s apart | Lookups (guard + httpx) | Time per call | Calls with a 2 s timeout |
+| Sequence | Before the pin | With the pin | Model sees, with the pin |
 |---|---|---|---|
-| with the cache | 1 + 27 | 41–75 ms | 0 of 10 |
-| without | 27 + 27 | 2044–2145 ms | 10 of 10 |
+| guard checks (public), then rebinding; cache as shipped (300 s) | guard 1×, httpx 1× → `127.0.0.1`; 1 connection there, opening with a TLS ClientHello | guard 1×; the connection goes to `18.184.194.200`; 0 to `127.0.0.1` | the API's answer (here 401, dummy credentials) |
+| the guard's lookup gets the public address, the next one `127.0.0.1` (TTL 0) | as above | guard 1×, connection 1× → `127.0.0.1`, blocked; 0 connections | «Konfigurationsfehler: Der SSRF-Schutz hat die Anfrage gestoppt …» |
+| rebinding already in effect when the guard looks | guard 1× → blocked | the same | the same |
 
-Each call ran on a fresh client, so httpx opened 27 connections, each to a
-local listener that closed it, one attempt per request. Back to back, the
-cache does not prevent the timeout either: five of ten calls with it ran
-into one, all ten without. The guard resolves on the event loop, so a
-timeout there holds every other tool call too — two of the ten without the
-cache, one with. Not measured: a warm connection pool, where httpx resolves
-less while the guard without the cache still resolves 27 times; and hosts
-with a caching stub resolver (macOS, Windows, systemd-resolved), where the
-burst likely costs nothing.
+The pinned connection to `18.184.194.200` passed TLS with
+`server_hostname` `api.srgssr.ch`. The measuring container sits behind a
+sandbox that re-issues TLS certificates, so the chain was the sandbox's,
+not SRG SSR's; what the measurement shows is the name the certificate was
+checked against.
+`test_the_connection_uses_the_address_the_check_passed` in
+`tests/test_unit.py` holds the three rows, on loopback; if it goes red,
+change this table with it.
+
+### The check cache is the pin
+
+On 21.12.2026, before the pin, removing the cache was prepared and dropped
+after measuring what it cost; that weighing is in the changelog. With the
+pin, the cache is what connections use, and the question is a different
+one: how long a checked address is used. Within five minutes, a rebinding
+does not move the connection; after that, the next connection checks
+again. The price is the other direction: if `api.srgssr.ch` moves, the
+server follows up to five minutes late.
+
+The pin also spares the lookups httpx made. Measured 21.12.2026 in a cloud
+container whose resolver (`options timeout:2 attempts:3`, no local cache)
+throttles lookups that come in quick succession — back to back, roughly
+every 51st lookup timed out and was answered on the retry two seconds
+later; 50 ms apart, none of 540. A listing without a letter filter makes
+27 requests, each on a new connection here (fresh client per call, all
+addresses on a local listener, the blocklist empty in the probe so that
+nothing left the machine):
+
+| `srgssr_video_get_shows` without a letter filter, 10 calls | Lookups (guard + later) | Time per call | Calls with a 2 s timeout |
+|---|---|---|---|
+| before the pin, 1 s apart | 1 + 27 (httpx) | 44–102 ms | 0 of 10 |
+| with the pin, 1 s apart | 1 + 0 | 36–50 ms | 0 of 10 |
+| before the pin, back to back | 1 + 27 (httpx) | 43–2047 ms | 5 of 10 |
+| with the pin, back to back | 1 + 0 | 33–47 ms | 0 of 10 |
 
 `test_a_listing_without_a_letter_filter_checks_the_address_once` holds the
-one check; if it goes red because the cache went, weigh this again.
+one check.
 
-What would close the window instead of moving it: connecting to the
-checked address. httpx 0.29.0 takes no network backend on its transport,
-so that means httpcore internals; it would also spare the lookups httpx
-makes. Until then the window is an accepted risk, recorded in
-[SECURITY.md](../SECURITY.md#sec-005--dns-rebinding-window-between-check-and-connect).
+What remains:
 
-What narrows the window, short of a proxy:
-
-- **HTTP keepalive on the shared httpx client** (`SDK-001`) — a pooled
-  connection is not resolved again.
-- **TLS** — the client verifies the certificate for `api.srgssr.ch`. An
-  internal host reached this way gets a handshake; the request itself
-  reaches only a host that presents a certificate for `api.srgssr.ch`
-  from a CA the client trusts (measured for the proxy case below).
-- **An OS-level DNS cache**, where one runs (nscd, systemd-resolved), can
-  make both lookups see the same answer, but only for the record's TTL,
-  and whoever controls the answer also sets the TTL. glibc alone caches
-  nothing. Not measured here.
+- **Behind a proxy, nothing is pinned.** The proxy resolves; see below.
+  Measured 21.12.2026 with the agent proxy of this environment: no local
+  lookup of `api.srgssr.ch`, `_PinnedBackend` never asked, the request
+  answered through the proxy — the same as before the pin.
+- **The pin rests on httpx internals.** httpx 0.29.0 takes no network
+  backend on its transport, and handing the client a transport of its own
+  would switch off `HTTPS_PROXY` and `NO_PROXY` from the environment. So
+  `_pin_direct_connections` replaces the backend of the pool httpx built
+  (`client._transport._pool._network_backend`, read for httpx 0.29.0 and
+  httpcore 1.0.9). If a release moves it, the server does not fall back to
+  unpinned connections: creating the client raises, and every request
+  fails with «SEC-005: cannot pin connections to checked addresses …».
+  `test_pinning_refuses_a_client_it_cannot_pin` and the table test go red
+  first. `httpcore` is declared directly, below 2.
+- **One address at a time.** Several checked addresses are tried in order
+  within the one connect timeout, without the head start anyio gives IPv6.
+  A first address that swallows packets uses up the timeout. Today
+  `api.srgssr.ch` resolves to one IPv4 address (21.12.2026), so this
+  costs nothing yet.
 
 For deployments where this is not enough — multi-tenant clouds,
 less-trusted DNS resolvers, or scopes beyond a single SRG-controlled
@@ -297,7 +305,7 @@ What follows for operators:
   everything. If that is not enough for your threat model, use a proxy
   that enforces the blocklist.
 - **`NO_PROXY` exempting `api.srgssr.ch`** sends the request direct, and
-  the in-process check applies as without a proxy.
+  the in-process check and the pin apply as without a proxy.
 
 ## Maintenance
 
@@ -308,7 +316,7 @@ What follows for operators:
 
 ## References
 
-- Code-layer allowlist: [`src/srgssr_mcp/_http.py`](../src/srgssr_mcp/_http.py) (`ALLOWED_HOSTS`, `_validate_url_safe`, `DNS_PIN_TTL_SECONDS`)
+- Code-layer allowlist: [`src/srgssr_mcp/_http.py`](../src/srgssr_mcp/_http.py) (`ALLOWED_HOSTS`, `_validate_url_safe`, `DNS_PIN_TTL_SECONDS`, `_PinnedBackend`)
 - Findings: [`audits/2026-04-30-srgssr-mcp/findings/SEC-004-ssrf-prevention.md`](../audits/2026-04-30-srgssr-mcp/findings/SEC-004-ssrf-prevention.md), [`audits/2026-04-30-srgssr-mcp/findings/SEC-021-egress-allowlist.md`](../audits/2026-04-30-srgssr-mcp/findings/SEC-021-egress-allowlist.md)
 - SEC-005 audit finding: [`audits/2026-05-05T041445-Z-srgssr-mcp/findings/SEC-005-dns-rebinding-toctou.md`](../audits/2026-05-05T041445-Z-srgssr-mcp/findings/SEC-005-dns-rebinding-toctou.md)
 - [Stripe Smokescreen](https://github.com/stripe/smokescreen) — egress proxy with built-in DNS pinning

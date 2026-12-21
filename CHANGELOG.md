@@ -482,6 +482,71 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     Abwaegung gehoert neu gemacht.
   - Unveraendert: der Befund unter `audits/`. Er ist eine Momentaufnahme
     des Audits, `audit-report.md` gibt ihn woertlich wieder.
+  - Das Fenster schliesst der Eintrag darunter, noch am selben Tag; dort faellt
+    das Restrisiko wieder aus SECURITY.
+
+- **SEC-005: Die Verbindung geht an die gepruefte Adresse.** Bisher loeste
+  httpx `api.srgssr.ch` fuer jede neue Verbindung selbst auf, nach dem
+  SSRF-Schutz und unabhaengig von ihm; das Fenster dazwischen war seit dem
+  Eintrag darueber ein akzeptiertes Restrisiko. Jetzt oeffnet der geteilte
+  Client seine direkten Verbindungen ueber `_PinnedBackend`, der die Adressen
+  aus dem Pruef-Cache nimmt; httpx loest den Namen nicht mehr ein zweites Mal
+  auf.
+  - Gemessen am 21.12.2026 ohne Proxy, mit derselben Probe gegen den Code vor
+    und nach der Aenderung, ein Versuch pro Anfrage. Der Resolver antwortete
+    erst mit `18.184.194.200` (die Adresse von `api.srgssr.ch` an diesem Tag),
+    dann mit `127.0.0.1`, wo ein Horcher Verbindungen zaehlte. Nach bestandener
+    Pruefung ging die Verbindung vorher an `127.0.0.1` (ein TLS-ClientHello
+    beim Horcher), jetzt an `18.184.194.200` (Antwort 401 auf die
+    Attrappen-Zugangsdaten, nichts beim Horcher). Im Wettlauf — der Schutz
+    bekommt die oeffentliche Adresse, die naechste Aufloesung `127.0.0.1`,
+    TTL 0 — sperrt jetzt die Verbindung selbst: «Konfigurationsfehler: Der
+    SSRF-Schutz hat die Anfrage gestoppt …». TLS prueft weiter gegen
+    `api.srgssr.ch`, nicht gegen die Adresse.
+  - Ist der Eintrag beim Verbindungsaufbau abgelaufen, loest die Verbindung
+    selbst auf, prueft und speichert, in einem Worker-Thread statt auf der
+    Event-Loop. Auch eine Anfrage, die am Schutz vorbeigeht, erreicht so keine
+    gesperrte Adresse: Die direkte Anfrage an `127.0.0.1` in
+    `test_the_servers_own_client_decides_by_https_proxy_and_no_proxy[no_proxy]`
+    endet jetzt mit dem Konfigurationsfehler statt mit einer abgewiesenen
+    Verbindung. Scheitert diese Aufloesung, bleibt es ein `ConnectError` mit
+    derselben Meldung wie beim Schutz, wiederholt wie bisher.
+  - Mehrere gepruefte Adressen werden in der Reihenfolge des Resolvers
+    versucht, innerhalb des einen Verbindungs-Timeouts. Scheitern alle, haengt
+    an der Kette eine Gruppe mit dem Socket-Fehler jedes Versuchs, wie bei
+    anyio; `_not_connected` liest sie.
+  - **Nebenwirkung: Die Aufloesungen von httpx entfallen.**
+    `srgssr_video_get_shows` ohne Buchstabenfilter (27 Anfragen, frischer
+    Client je Aufruf, alle Adressen lokal): vorher 1 + 27 Aufloesungen
+    (Schutz + httpx), jetzt nur die eine des Schutzes. Ohne Abstand zwischen
+    den Aufrufen lief vorher jeder zweite in ein 2-s-Timeout des drosselnden
+    Resolvers (43–2047 ms), jetzt keiner von zehn (33–47 ms).
+  - **Der Preis.** httpx 0.29.0 nimmt fuer seinen Transport kein
+    Netzwerk-Backend, und ein eigener Transport schaltete `HTTPS_PROXY` und
+    `NO_PROXY` aus der Umgebung ab. `_pin_direct_connections` ersetzt deshalb
+    das Backend des Pools, den httpx gebaut hat — private API in httpx und
+    httpcore, gelesen fuer httpx 0.29.0 und httpcore 1.0.9. Verschiebt ein
+    Release sie, faellt der Server nicht still auf ungepinnte Verbindungen
+    zurueck: Das Anlegen des Clients scheitert, jede Anfrage mit «SEC-005:
+    cannot pin connections to checked addresses …». `httpcore` steht deshalb
+    jetzt direkt in `pyproject.toml`, unter 2.
+  - Mehrere Adressen gehen nacheinander, ohne den Vorsprung, den anyio IPv6
+    gibt; eine erste Adresse, die Pakete schluckt, verbraucht den ganzen
+    Timeout. `api.srgssr.ch` hatte am 21.12.2026 eine einzige IPv4-Adresse. Und
+    zieht `api.srgssr.ch` um, folgt der Server bis zu fuenf Minuten spaeter.
+  - Hinter einem Proxy aendert sich nichts. Gemessen mit dem Agent-Proxy dieser
+    Umgebung: vorher wie nachher keine lokale Aufloesung, `_PinnedBackend` nie
+    gefragt, Antwort ueber den Proxy.
+  - Neu: `test_the_connection_uses_the_address_the_check_passed` ersetzt
+    `test_the_address_check_and_the_connection_resolve_separately` und haelt
+    die Tabelle in `docs/network-egress.md`. Dazu Tests fuer mehrere Adressen,
+    ihre Reihenfolge, die Fehlerkette, die Verbindung ohne vorherige Pruefung
+    und den Client, der sich nicht pinnen laesst.
+  - Nachgefuehrt: SECURITY (DE/EN) — das akzeptierte Restrisiko faellt weg, die
+    Zeile im Sicherheitsstatus nennt das Pinning —, Kontrolle 3 im README
+    (DE/EN) und der Abschnitt SEC-005 in `docs/network-egress.md`, dessen
+    Cache-Abschnitt jetzt «The check cache is the pin» heisst. Unveraendert:
+    der Befund unter `audits/`.
 
 ## [2.2.0] - 2026-12-11
 
