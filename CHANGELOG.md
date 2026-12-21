@@ -529,7 +529,8 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     Release sie, faellt der Server nicht still auf ungepinnte Verbindungen
     zurueck: Das Anlegen des Clients scheitert, jede Anfrage mit «SEC-005:
     cannot pin connections to checked addresses …». `httpcore` steht deshalb
-    jetzt direkt in `pyproject.toml`, unter 2.
+    jetzt direkt in `pyproject.toml`, unter 2 (und ab 1.0.9: letzter Eintrag
+    dieses Abschnitts).
   - Mehrere Adressen gehen nacheinander, nicht gestaffelt nebeneinander wie bei
     anyio; eine erste Adresse, die Pakete schluckte, verbrauchte den ganzen
     Timeout (behoben im Eintrag darunter). `api.srgssr.ch` hatte am 21.12.2026
@@ -579,6 +580,29 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     Warteschlange — nur unter Linux, wo dieses Verhalten gemessen ist.
     Nachgefuehrt: der Docstring von `_PinnedBackend` und der Punkt «One address
     at a time» in `docs/network-egress.md`.
+
+- **httpcore ab 1.0.9 statt ab 1.0.0.** Seit dem Pinning steht `httpcore`
+  direkt in `pyproject.toml` — mit einer Untergrenze, auf der niemand die
+  Tests gefahren hatte.
+  - Gemessen am 21.12.2026 mit httpx 0.27.0, aeltere Versionen mit
+    `--no-deps` erzwungen: Mit 1.0.8 besteht die Suite. Mit 1.0.5 fallen vier
+    TLS-Tests (ein nicht akzeptiertes Zertifikat wird wieder wiederholt und
+    falsch benannt), mit 1.0.0 zehn, darunter drei Pinning-Tests
+    (`anyio.EndOfStream`, wo ein `ConnectError` hingehoert). Die
+    Fail-closed-Pruefung faengt davon nichts: `_PinnedBackend` sass jedes Mal
+    an seinem Platz.
+  - Die Grenze ist trotzdem nicht 1.0.8: Diese Version verlangt h11 vor der
+    Version 0.15, und h11 vor 0.16 ist von GHSA-vqfr-h8mv-ghfj betroffen.
+    Erst httpcore 1.0.9 verlangt h11 ab 0.16.
+  - Installieren liess sich Aelteres schon vorher nicht: `httpcore2`, ueber
+    `mcp`, verlangt h11 ab 0.16. Das sicherte eine fremde
+    Abhaengigkeitskette zu, nicht diese Datei.
+  - `httpx>=0.27.0` haelt: Die Suite lief am selben Tag auch mit httpx 0.27.0
+    und 0.28.1 gruen, mit `_PinnedBackend` an seinem Platz.
+  - Neu: `test_the_httpcore_floor_is_one_the_suite_passed_on` haelt die
+    Untergrenze bei mindestens 1.0.9 — `>=`, damit ein Bump, der sie anhebt,
+    gruen bleibt. Nachgefuehrt: der Punkt «The pin rests on httpx internals»
+    in `docs/network-egress.md`.
 
 ## [2.2.0] - 2026-12-11
 
