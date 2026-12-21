@@ -6,8 +6,7 @@
 and was hardened against the internal MCP best-practice audit catalogue. This
 document summarises the security posture and records the **accepted-risk**
 decisions for controls that are deliberately handled at the portfolio/gateway
-layer rather than inside this single server, and for one residual risk inside
-it (SEC-005).
+layer rather than inside this single server.
 
 ## Supported Versions
 
@@ -44,7 +43,7 @@ already in place:
 | Area | Control |
 |---|---|
 | Egress | HTTPS-only code-layer allowlist to `api.srgssr.ch`; no user-controlled URLs are constructed (SEC-004 / SEC-021) — see [Egress Allowlist](README.md#egress-allowlist) |
-| SSRF / DNS rebinding | Every resolved IP is checked against private, loopback, link-local (incl. `169.254.169.254`), CGNAT, multicast and reserved ranges — without a proxy; behind `HTTPS_PROXY` the proxy resolves and the address check is its own (log: `ssrf_ip_check_left_to_proxy`); the connection resolves the name again, and a passed check is trusted for 5 minutes, so a DNS-rebinding window remains (SEC-005, measured in [docs/network-egress.md](docs/network-egress.md#dns-rebinding-sec-005); [accepted risk](#sec-005--dns-rebinding-window-between-check-and-connect)) |
+| SSRF / DNS rebinding | Every resolved IP is checked against private, loopback, link-local (incl. `169.254.169.254`), CGNAT, multicast and reserved ranges — without a proxy; behind `HTTPS_PROXY` the proxy resolves and the address check is its own (log: `ssrf_ip_check_left_to_proxy`); without a proxy, connections go to the addresses the check passed and do not resolve the name again (SEC-005: pinned since 21.12.2026, an accepted risk before that; measured in [docs/network-egress.md](docs/network-egress.md#dns-rebinding-sec-005)) |
 | TLS | Certificate verification on by default (httpx default); never disabled |
 | Binding | stdio transport by default; the optional HTTP/SSE transport binds via the SDK default and is driven by explicit env vars (`SRGSSR_MCP_HOST`/`PORT`) |
 | Input | Pydantic v2 strict validation on every tool input model; business units and IDs validated before any request is issued |
@@ -82,28 +81,6 @@ host-side concern. This server's tool definitions are version-controlled,
 authored in-repo, and reviewed via PR; there is no dynamic or remote tool
 registration. Cross-server poisoning detection remains a gateway/host
 responsibility tracked at the portfolio level.
-
-## Accepted Risks (in this server)
-
-### SEC-005 — DNS-rebinding window between check and connect
-
-**Status:** accepted risk (21.12.2026). The audit rated it high and blocking
-([finding](audits/2026-05-05T041445-Z-srgssr-mcp/findings/SEC-005-dns-rebinding-toctou.md),
-left as it was); the acceptance holds without a proxy, and for a cloud
-deployment the trigger below applies instead.
-Without a proxy, the address check and the connection resolve the name
-separately, and a passed check is trusted for five minutes. A resolver that
-answers the two differently sends the connection elsewhere, with or without
-that cache. Such a host gets a TLS handshake attempt; the request itself
-only if it presents a valid certificate for `api.srgssr.ch`. Removing the
-cache was measured and dropped: it would not close the window, and on a
-throttling resolver it made a listing of 27 requests wait two seconds
-([docs/network-egress.md](docs/network-egress.md#why-the-check-cache-stays)).
-What closes the window: a network-layer egress proxy that resolves and
-blocks itself (Smokescreen, same document) — the finding's own option B —
-or connecting to the checked address, which needs httpcore internals.
-Revisit with the triggers below, and wherever the DNS between this server
-and `api.srgssr.ch` is not trusted.
 
 ## Re-evaluation Triggers
 

@@ -360,7 +360,7 @@ class FailureDetailTest(unittest.TestCase):
         self.assertNotIn("ueber das Schema sagt dieser Lauf nichts", reason)
 
     def test_ein_dns_ausfall_in_httpx_ist_derselbe_befund(self):
-        """Warmer Pin-Cache: httpx loest auf, nicht der Waechter — dieselbe Zeile im Issue."""
+        """Pruefung abgelaufen: die Verbindung loest auf, nicht der Waechter — dieselbe Zeile im Issue."""
         import socket
 
         _, reason = self._state(cases(("test_a", connect_message(socket.gaierror(-2, "Name or service not known")))))

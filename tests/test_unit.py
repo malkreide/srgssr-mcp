@@ -2384,10 +2384,13 @@ def test_handle_error_404_with_hint_appends_recovery_tip():
 # SSRF defense: HTTPS enforcement + host allowlist + IP blocklist (SEC-004)
 # ---------------------------------------------------------------------------
 
+import ipaddress  # noqa: E402
 import socket as _socket  # noqa: E402
 import struct  # noqa: E402
 import time  # noqa: E402
 from urllib.parse import urlparse  # noqa: E402
+
+import httpcore  # noqa: E402
 
 from srgssr_mcp import _http as _http_mod  # noqa: E402
 
@@ -2570,16 +2573,25 @@ async def _answers_in_plain_http(reader, writer):
     writer.close()
 
 
-async def test_a_dns_failure_inside_httpx_reads_like_the_guards_own(monkeypatch, caplog):
-    """The finding: same outage, two messages, depending on the age of the pin cache."""
+async def test_a_dns_failure_at_connect_reads_like_the_guards_own(monkeypatch, caplog):
+    """The finding: same outage, two messages, depending on which lookup fails.
+
+    The guard's lookup passes; the pin is stale by the time the connection
+    opens (TTL 0 here), so the connection resolves and checks for itself, and
+    that lookup fails. It stays a ConnectError, retried like one.
+    """
     from srgssr_mcp.tools.polis import _clear_reference_cache
 
     _clear_reference_cache()
-    # Warm pin cache: the guard does not resolve, httpx does.
-    _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ip": "63.178.6.210", "resolved_at": time.monotonic()}
-    # No proxy, so httpx resolves api.srgssr.ch itself; conftest closes the client.
-    _http_mod._http_client = httpx.AsyncClient(trust_env=False)
-    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _unresolvable)
+    monkeypatch.setattr(_http_mod, "DNS_PIN_TTL_SECONDS", 0.0)
+    answers = iter([_fake_addrinfo("63.178.6.210")])
+
+    def fails_after_the_guard(host, *args, **kwargs):
+        answer = next(answers, None)
+        return answer if answer is not None else _unresolvable(host, *args, **kwargs)
+
+    # No proxy (conftest), so the shared, pinned client connects directly.
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", fails_after_the_guard)
     result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
     assert isinstance(result, ToolErrorResponse)
     assert result.error_type == "ConnectError"
@@ -2817,7 +2829,14 @@ async def test_a_refused_connection_without_a_proxy_still_names_srgssr(caplog):
 
 @_pytest.mark.parametrize("no_proxy, proxied", [(None, True), ("127.0.0.1", False)], ids=["proxied", "no_proxy"])
 async def test_the_servers_own_client_decides_by_https_proxy_and_no_proxy(no_proxy, proxied, monkeypatch):
-    """The client as the server makes it, from the environment (trust_env)."""
+    """The client as the server makes it, from the environment (trust_env).
+
+    Through the proxy, the proxy is asked, and nothing answers. Direct, the
+    connection goes through the pinned backend, which checks the address even
+    though this request skips the guard: 127.0.0.1 is stopped before any
+    connection (SEC-005). Until 21.12.2026 the direct request reached the port
+    and was refused.
+    """
     for var in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
         monkeypatch.delenv(var, raising=False)
         monkeypatch.delenv(var.lower(), raising=False)
@@ -2825,11 +2844,11 @@ async def test_the_servers_own_client_decides_by_https_proxy_and_no_proxy(no_pro
     if no_proxy:
         monkeypatch.setenv("NO_PROXY", no_proxy)
     client = await _http_mod._get_http_client()
-    with _pytest.raises(httpx.ConnectError) as exc:
+    with _pytest.raises(httpx.ConnectError if proxied else _http_mod.BlockedAddressError) as exc:
         await client.get(f"https://127.0.0.1:{_free_port()}/")
     msg = _server._handle_error(exc.value)
     assert ("(Proxy nicht erreichbar)" in msg) is proxied, msg
-    assert ("(Verbindungsaufbau fehlgeschlagen)" in msg) is not proxied, msg
+    assert ("Der SSRF-Schutz hat die Anfrage gestoppt" in msg) is not proxied, msg
 
 
 @_pytest.mark.parametrize("rst", [True, False], ids=["rst", "fin"])
@@ -2882,7 +2901,7 @@ async def test_an_unreachable_proxy_reaches_the_model_through_a_tool():
     from srgssr_mcp.tools.polis import _clear_reference_cache
 
     _clear_reference_cache()
-    _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ip": "63.178.6.210", "resolved_at": time.monotonic()}
+    _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ips": ("63.178.6.210",), "resolved_at": time.monotonic()}
     _http_mod._http_client = httpx.AsyncClient(proxy=f"http://127.0.0.1:{_free_port()}", trust_env=False)
     result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
     assert isinstance(result, ToolErrorResponse)
@@ -3131,7 +3150,7 @@ async def test_a_proxy_hanging_up_reaches_the_model_through_a_tool():
     server = await asyncio.start_server(_hanging_up(b"", False), "127.0.0.1", 0)
     try:
         _clear_reference_cache()
-        _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ip": "63.178.6.210", "resolved_at": time.monotonic()}
+        _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ips": ("63.178.6.210",), "resolved_at": time.monotonic()}
         _http_mod._http_client = httpx.AsyncClient(
             proxy=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", trust_env=False
         )
@@ -3286,7 +3305,7 @@ async def test_a_proxy_answering_no_http_reaches_the_model_through_a_tool_once()
     server = await asyncio.start_server(peer, "127.0.0.1", 0)
     try:
         _clear_reference_cache()
-        _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ip": "63.178.6.210", "resolved_at": time.monotonic()}
+        _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ips": ("63.178.6.210",), "resolved_at": time.monotonic()}
         _http_mod._http_client = httpx.AsyncClient(
             proxy=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", trust_env=False
         )
@@ -3595,9 +3614,9 @@ def test_daily_briefing_extra_field_rejected():
 
 
 async def test_validate_url_safe_populates_dns_pin_cache(monkeypatch):
-    """SEC-005: validate records the checked IP in _dns_pin_cache. Nothing
-    connects to it; the entry only marks the host as checked for the TTL
-    (see test_the_address_check_and_the_connection_resolve_separately)."""
+    """SEC-005: validate records every checked address in _dns_pin_cache;
+    within the TTL, connections go to them
+    (see test_the_connection_uses_the_address_the_check_passed)."""
     from srgssr_mcp import _http
 
     _http._dns_pin_cache.clear()
@@ -3612,8 +3631,19 @@ async def test_validate_url_safe_populates_dns_pin_cache(monkeypatch):
 
     cached = _http._dns_pin_cache.get("api.srgssr.ch")
     assert cached is not None
-    assert cached["ip"] == "1.2.3.4"
+    assert cached["ips"] == ("1.2.3.4",)
     _http._dns_pin_cache.clear()
+
+
+def test_the_checked_addresses_keep_the_resolvers_order_once_each(monkeypatch):
+    """The order is the order connections try them in; a repeat would be
+    tried twice within the one connect timeout."""
+    monkeypatch.setattr(
+        _http_mod.socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [*_fake_addrinfo("192.0.2.2"), *_fake_addrinfo("192.0.2.1"), *_fake_addrinfo("192.0.2.2")],
+    )
+    assert _http_mod._resolve_and_validate_addrinfo("api.srgssr.ch") == ("192.0.2.2", "192.0.2.1")
 
 
 async def test_validate_url_safe_skips_dns_when_cache_warm(monkeypatch):
@@ -3622,7 +3652,7 @@ async def test_validate_url_safe_skips_dns_when_cache_warm(monkeypatch):
     from srgssr_mcp import _http
 
     _http._dns_pin_cache["api.srgssr.ch"] = {
-        "ip": "9.9.9.9",
+        "ips": ("9.9.9.9",),
         "resolved_at": time.monotonic(),
     }
 
@@ -3647,7 +3677,7 @@ async def test_validate_url_safe_re_resolves_after_ttl(monkeypatch):
 
     # Pre-populate with an entry that is just past its TTL.
     _http._dns_pin_cache["api.srgssr.ch"] = {
-        "ip": "9.9.9.9",
+        "ips": ("9.9.9.9",),
         "resolved_at": time.monotonic() - _http.DNS_PIN_TTL_SECONDS - 1.0,
     }
 
@@ -3660,16 +3690,16 @@ async def test_validate_url_safe_re_resolves_after_ttl(monkeypatch):
     _server._validate_url_safe("https://api.srgssr.ch/foo")
     cached = _http._dns_pin_cache.get("api.srgssr.ch")
     assert cached is not None
-    assert cached["ip"] == "4.4.4.4", "expired entry must be replaced by fresh resolution"
+    assert cached["ips"] == ("4.4.4.4",), "expired entry must be replaced by fresh resolution"
     _http._dns_pin_cache.clear()
 
 
-# SEC-005: warum der Pruef-Cache bleibt (21.12.2026, docs/network-egress.md,
-# «Why the check cache stays»). Ohne ihn prueft eine Liste ohne
-# Buchstabenfilter 27-mal statt einmal; zusammen mit den 27 Aufloesungen von
-# httpx lief das bei einem drosselnden Resolver in jedem Aufruf in ein
-# 2-s-Timeout. Wird der Test rot, weil der Cache faellt, gehoert die
-# Abwaegung dort neu gemacht.
+# SEC-005: eine Pruefung fuer 27 Anfragen (docs/network-egress.md, «The
+# check cache is the pin»). Ohne den Cache pruefte eine Liste ohne
+# Buchstabenfilter 27-mal statt einmal; bei einem drosselnden Resolver lief
+# das am 21.12.2026 in jedem Aufruf in ein 2-s-Timeout. respx ersetzt den
+# Transport, gezaehlt wird hier also nur der Schutz; dass auch die
+# Verbindungen nicht neu aufloesen, haelt der Tabellentest darunter fest.
 @respx.mock
 async def test_a_listing_without_a_letter_filter_checks_the_address_once(monkeypatch):
     """One address check for 27 requests: the lookups the cache saves."""
@@ -3686,56 +3716,193 @@ async def test_a_listing_without_a_letter_filter_checks_the_address_once(monkeyp
     assert lookups == ["api.srgssr.ch"]
 
 
-# SEC-005 nachgemessen (20.12.2026). Pruefung und Verbindungsaufbau loesen den
-# Namen getrennt auf; keine Verbindung benutzt die gepruefte Adresse. Ein
-# Transport, der das taete (``PinnedDNSTransport`` in frueheren Kommentaren),
-# wurde nie ausgeliefert (Commit da43df6). Der Test haelt die Tabelle in
-# docs/network-egress.md fest, Abschnitt «DNS Rebinding (SEC-005)»: Wird er rot,
-# weil jemand die Verbindung an die gepruefte Adresse bindet oder den Cache
-# aendert, gehoert die Doku mitgeaendert. Der Port in der URL fuehrt die
-# Verbindung auf einen lokalen Horcher; die Pruefung sieht nur den Host.
-@_pytest.mark.parametrize(
-    "ttl, checked_before, connects",
-    [(None, True, True), (0.0, True, False), (0.0, False, True)],
-    ids=["cache", "no-cache", "race"],
-)
-async def test_the_address_check_and_the_connection_resolve_separately(ttl, checked_before, connects, monkeypatch):
-    connections: list[bytes] = []
+# SEC-005: Die Verbindung geht an die Adresse, die die Pruefung durchgelassen
+# hat (gepinnt seit 21.12.2026; vorher loeste httpx den Namen ein zweites Mal
+# auf, gemessen 20.12.2026). Der Test haelt die Tabelle in
+# docs/network-egress.md fest, Abschnitt «DNS Rebinding (SEC-005)»: Wird er
+# rot, gehoert die Doku mitgeaendert. Alles auf Loopback: Die gepruefte Adresse
+# ist 127.0.0.1, dort horcht ein lokaler Dienst; die Adresse nach dem Rebinding
+# ist 127.0.0.2. Dafuer sperrt die Blocklist hier nur 127.0.0.2 — sonst muesste
+# die gepinnte Verbindung eine echte oeffentliche Adresse ansteuern. Der Port in
+# der URL fuehrt die Verbindung auf den Horcher; die Pruefung sieht nur den Host.
+_CHECKED = "127.0.0.1"
+_REBOUND = "127.0.0.2"
 
-    async def internal_host(reader, writer):
-        connections.append(await reader.read(5))
-        writer.close()
 
-    listener = await asyncio.start_server(internal_host, "127.0.0.1", 0)
-    port = listener.sockets[0].getsockname()[1]
-    answers = iter(["63.178.6.210"])  # once public, from then on loopback
+def _rebinding_resolver(first: list[str], lookups: list[str]):
+    """getaddrinfo for api.srgssr.ch: ``first`` once, from then on _REBOUND."""
+    answers = iter([first])
     real = _socket.getaddrinfo
 
-    def rebinding_dns(host, port_, *args, **kwargs):
+    def resolve(host, port_, *args, **kwargs):
         name = host.decode() if isinstance(host, bytes) else host
         if name != "api.srgssr.ch":
             return real(host, port_, *args, **kwargs)
-        ip = next(answers, "127.0.0.1")
-        return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, port_ or 0))]
+        ips = next(answers, [_REBOUND])
+        lookups.append(",".join(ips))
+        return [
+            (_socket.AF_INET6 if ":" in ip else _socket.AF_INET, _socket.SOCK_STREAM, 6, "", (ip, port_ or 0))
+            for ip in ips
+        ]
 
-    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", rebinding_dns)
+    return resolve
+
+
+async def _listen_on_checked():
+    connections: list[bytes] = []
+
+    async def checked_host(reader, writer):
+        connections.append(await reader.read(5))
+        writer.close()
+
+    listener = await asyncio.start_server(checked_host, _CHECKED, 0)
+    return listener, listener.sockets[0].getsockname()[1], connections
+
+
+@_pytest.mark.parametrize(
+    "ttl, checked_before, outcome",
+    [(None, True, "checked"), (0.0, True, "guard"), (0.0, False, "connect")],
+    ids=["after-a-passed-check", "stale-pin", "race"],
+)
+async def test_the_connection_uses_the_address_the_check_passed(ttl, checked_before, outcome, monkeypatch):
+    lookups: list[str] = []
+    listener, port, connections = await _listen_on_checked()
+    monkeypatch.setattr(_http_mod, "_BLOCKED_IP_NETWORKS", (ipaddress.ip_network(f"{_REBOUND}/32"),))
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _rebinding_resolver([_CHECKED], lookups))
     if ttl is not None:
         monkeypatch.setattr(_http_mod, "DNS_PIN_TTL_SECONDS", ttl)
     url = f"https://api.srgssr.ch:{port}/polis-api/v2/votations"
+    await _http_mod._get_http_client()  # pinned like in the server
     if checked_before:
-        _server._validate_url_safe(url)
-        assert _http_mod._dns_pin_cache["api.srgssr.ch"]["ip"] == "63.178.6.210"
+        _server._validate_url_safe(url)  # passes: the first answer is the checked address
+        assert _http_mod._dns_pin_cache["api.srgssr.ch"]["ips"] == (_CHECKED,)
     try:
-        with _pytest.raises(httpx.ConnectError if connects else _http_mod.BlockedAddressError):
+        with _pytest.raises(httpx.ConnectError if outcome == "checked" else _http_mod.BlockedAddressError):
             await _http_mod._api_get(url)
     finally:
         listener.close()
         await listener.wait_closed()
-    if connects:
-        assert connections, "the connection went to the address the check never saw"
+    if outcome == "checked":
+        # Every attempt went to the checked address, none resolved the name again.
+        assert connections, "the connection did not go to the checked address"
         assert all(first.startswith(b"\x16\x03") for first in connections)  # a TLS ClientHello each
+        assert lookups == [_CHECKED]
     else:
+        # Blocked before any connection: by the guard (stale pin) or, in the
+        # race, by the connection's own check of the rebound answer.
         assert connections == []
+        assert lookups == [_CHECKED, _REBOUND]
+
+
+async def test_the_connection_tries_every_checked_address_in_turn(monkeypatch):
+    """Two checked addresses, the first refuses: the second gets the connection.
+
+    The DNS has moved on by then (rebinding), so a connection that resolved
+    again would reach neither.
+    """
+    lookups: list[str] = []
+    listener, port, connections = await _listen_on_checked()
+    monkeypatch.setattr(_http_mod, "_BLOCKED_IP_NETWORKS", (ipaddress.ip_network(f"{_REBOUND}/32"),))
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _rebinding_resolver(["::1", _CHECKED], lookups))
+    url = f"https://api.srgssr.ch:{port}/polis-api/v2/votations"
+    await _http_mod._get_http_client()
+    _server._validate_url_safe(url)
+    assert _http_mod._dns_pin_cache["api.srgssr.ch"]["ips"] == ("::1", _CHECKED)
+    try:
+        with _pytest.raises(httpx.ConnectError):
+            await _http_mod._api_get(url)
+    finally:
+        listener.close()
+        await listener.wait_closed()
+    assert connections, "the second checked address was not tried"
+    assert lookups == [f"::1,{_CHECKED}"]
+
+
+async def test_when_every_checked_address_fails_the_chain_holds_each_attempt(monkeypatch):
+    """Like anyio for a name with several addresses: one group, a member each.
+
+    _not_connected reads the group (every attempt must have failed to
+    connect); raising only the last attempt would let one stand for all.
+    """
+    monkeypatch.setattr(_http_mod, "_BLOCKED_IP_NETWORKS", ())
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _rebinding_resolver(["::1", _CHECKED], []))
+    url = f"https://api.srgssr.ch:{_free_port()}/polis-api/v2/votations"
+    await _http_mod._get_http_client()
+    with _pytest.raises(httpx.ConnectError) as caught:
+        await _http_mod._api_get(url)
+    groups = [link for link in _http_mod._exception_chain(caught.value) if isinstance(link, BaseExceptionGroup)]
+    assert len(groups) == 1
+    assert len(groups[0].exceptions) == 2
+    assert all(isinstance(member, OSError) for member in groups[0].exceptions)
+
+
+async def test_a_connection_without_a_prior_check_checks_and_pins_for_itself(monkeypatch, caplog):
+    """No guard before it (a raw request on the shared client): the connection
+    resolves, checks and stores — and the next one uses what it stored, though
+    DNS has moved on. A refused connection reads as it did before pinning."""
+    lookups: list[str] = []
+    monkeypatch.setattr(_http_mod, "_BLOCKED_IP_NETWORKS", (ipaddress.ip_network(f"{_REBOUND}/32"),))
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _rebinding_resolver([_CHECKED], lookups))
+    client = await _http_mod._get_http_client()
+    url = f"https://api.srgssr.ch:{_free_port()}/"
+    for _ in range(2):
+        with _pytest.raises(httpx.ConnectError) as caught:
+            await client.get(url)
+    assert lookups == [_CHECKED]
+    assert _http_mod._dns_pin_cache["api.srgssr.ch"]["ips"] == (_CHECKED,)
+    msg = _server._handle_error(caught.value)
+    assert "(Verbindungsaufbau fehlgeschlagen)" in msg, msg
+    assert _connect_failures(caplog)[-1]["cause"] == "connect"
+
+
+class _RecordingBackend(httpcore.AsyncNetworkBackend):
+    """Stands in for httpcore's backend; records what it is asked for."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        self.calls.append(("tcp", host, port))
+        raise httpcore.ConnectError("refused")
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        self.calls.append(("unix", path))
+
+    async def sleep(self, seconds):
+        self.calls.append(("sleep", seconds))
+
+
+async def test_the_pinned_backend_starts_no_attempt_without_time_left():
+    inner = _RecordingBackend()
+    _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ips": ("192.0.2.1",), "resolved_at": time.monotonic()}
+    with _pytest.raises(httpcore.ConnectTimeout):
+        await _http_mod._PinnedBackend(inner).connect_tcp("api.srgssr.ch", 443, timeout=0.0)
+    assert inner.calls == []
+
+
+async def test_the_pinned_backend_passes_the_rest_through():
+    inner = _RecordingBackend()
+    backend = _http_mod._PinnedBackend(inner)
+    await backend.connect_unix_socket("/run/x.sock")
+    await backend.sleep(0.5)
+    assert inner.calls == [("unix", "/run/x.sock"), ("sleep", 0.5)]
+
+
+def test_pinning_refuses_a_client_it_cannot_pin():
+    """httpx internals moved: no unpinned client goes out (SEC-005)."""
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+    with _pytest.raises(RuntimeError, match="SEC-005"):
+        _http_mod._pin_direct_connections(client)
+
+
+async def test_no_shared_client_is_left_behind_when_pinning_fails(monkeypatch):
+    def cannot_pin(_client):
+        raise RuntimeError("SEC-005: cannot pin")
+
+    monkeypatch.setattr(_http_mod, "_pin_direct_connections", cannot_pin)
+    with _pytest.raises(RuntimeError, match="SEC-005"):
+        await _http_mod._get_http_client()
+    assert _http_mod._http_client is None
 
 
 async def test_shared_http_client_is_reused_across_calls():
