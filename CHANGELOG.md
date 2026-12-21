@@ -5,6 +5,22 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-21
+
+Minor statt Patch, weil Aufrufer Fehler jetzt anders sehen: Meldungen, die
+ihre Ursache nennen statt «Konfigurationsfehler» oder «Unerwarteter Fehler»,
+und keine Wiederholungen mehr fuer Antworten, die beim naechsten Versuch
+gleich ausfielen. Dazu kommt `httpcore` als direkte Abhaengigkeit (ab 1.0.9,
+unter 2). Werkzeuge, Parameter und Ausgabeschemata sind unveraendert.
+
+Zu SEC-005 stehen unter «Geändert» vier Eintraege in der Reihenfolge, in der
+sie entstanden. Die ersten beiden beschreiben Zwischenstaende, die nie
+veroeffentlicht wurden: das offene Fenster zwischen Pruefung und Verbindung,
+dann den Pruef-Cache als akzeptiertes Restrisiko. In diesem Release geht die
+Verbindung an die gepruefte Adresse, und jede gepruefte Adresse bekommt ihren
+Anteil am Timeout; der letzte Eintrag, die Untergrenze von `httpcore`,
+gehoert dazu.
+
 ### Behoben
 
 - **Eine Antwort ohne JSON heisst nicht mehr «Konfigurationsfehler».** Am
