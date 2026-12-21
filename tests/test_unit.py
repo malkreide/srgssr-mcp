@@ -2387,6 +2387,7 @@ def test_handle_error_404_with_hint_appends_recovery_tip():
 import ipaddress  # noqa: E402
 import socket as _socket  # noqa: E402
 import struct  # noqa: E402
+import sys as _sys  # noqa: E402
 import time  # noqa: E402
 from urllib.parse import urlparse  # noqa: E402
 
@@ -3886,6 +3887,129 @@ async def test_the_pinned_backend_passes_the_rest_through():
     await backend.connect_unix_socket("/run/x.sock")
     await backend.sleep(0.5)
     assert inner.calls == [("unix", "/run/x.sock"), ("sleep", 0.5)]
+
+
+# SEC-005, Folge: Mehrere gepruefte Adressen gehen nacheinander, und bis zum
+# 21.12.2026 bekam die erste den ganzen Verbindungs-Timeout. Schluckte sie
+# Pakete, kam die zweite nie dran (gemessen: 4 s Timeout, ConnectTimeout, 0
+# Verbindungen bei der zweiten; vor dem Pinning erreichte anyio sie nach
+# 0,30 s). Jetzt bekommt jede Adresse einen gleichen Anteil der Restzeit. Die
+# Uhr ist echt: Das Fake-Backend schlaeft seinen Anteil wirklich ab.
+class _TimedBackend(httpcore.AsyncNetworkBackend):
+    """Silent addresses sleep out their timeout, refused ones fail at once."""
+
+    def __init__(self, silent=(), refused=()) -> None:
+        self.silent, self.refused = set(silent), set(refused)
+        self.calls: list[tuple[str, float | None]] = []
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        self.calls.append((host, timeout))
+        if host in self.silent:
+            await asyncio.sleep(timeout)
+            raise httpcore.ConnectTimeout("timed out")
+        if host in self.refused:
+            raise httpcore.ConnectError("refused")
+        return f"stream to {host}"
+
+    async def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise NotImplementedError
+
+    async def sleep(self, seconds):
+        raise NotImplementedError
+
+
+def _pin(*ips: str) -> None:
+    _http_mod._dns_pin_cache["api.srgssr.ch"] = {"ips": ips, "resolved_at": time.monotonic()}
+
+
+async def test_a_silent_first_address_gets_only_its_share_of_the_timeout():
+    _pin("192.0.2.1", "192.0.2.2")
+    inner = _TimedBackend(silent={"192.0.2.1"})
+    started = time.monotonic()
+    stream = await _http_mod._PinnedBackend(inner).connect_tcp("api.srgssr.ch", 443, timeout=0.4)
+    elapsed = time.monotonic() - started
+    assert stream == "stream to 192.0.2.2"
+    [(first, first_share), (second, second_share)] = inner.calls
+    assert (first, second) == ("192.0.2.1", "192.0.2.2")
+    assert 0.15 < first_share <= 0.2, first_share  # half of 0.4, not all of it
+    assert 0.1 < second_share <= 0.2, second_share  # what the first left
+    assert elapsed < 0.35, elapsed
+
+
+async def test_what_a_refusal_leaves_passes_on_to_the_next_address():
+    _pin("192.0.2.1", "192.0.2.2")
+    inner = _TimedBackend(refused={"192.0.2.1"})
+    await _http_mod._PinnedBackend(inner).connect_tcp("api.srgssr.ch", 443, timeout=0.4)
+    [(_, first_share), (_, second_share)] = inner.calls
+    assert first_share <= 0.2
+    assert second_share > 0.35, second_share  # not a fixed half: the refusal took no time
+
+
+async def test_when_every_checked_address_stays_silent_it_is_a_timeout():
+    """A ConnectTimeout, as when one address had the whole timeout — not a
+    connect failure, which would reach the model as a different cause."""
+    _pin("192.0.2.1", "192.0.2.2")
+    inner = _TimedBackend(silent={"192.0.2.1", "192.0.2.2"})
+    with _pytest.raises(httpcore.ConnectTimeout):
+        await _http_mod._PinnedBackend(inner).connect_tcp("api.srgssr.ch", 443, timeout=0.2)
+    assert [host for host, _ in inner.calls] == ["192.0.2.1", "192.0.2.2"]
+
+
+async def test_a_refusal_among_silent_addresses_is_a_connect_failure():
+    """A refusal is an answer: no timeout, whatever the others did."""
+    _pin("192.0.2.1", "192.0.2.2")
+    inner = _TimedBackend(silent={"192.0.2.1"}, refused={"192.0.2.2"})
+    with _pytest.raises(httpcore.ConnectError):
+        await _http_mod._PinnedBackend(inner).connect_tcp("api.srgssr.ch", 443, timeout=0.2)
+
+
+def _silent_listener(ip: str, port: int) -> list[_socket.socket]:
+    """A listener on ``ip:port`` whose one queue slot is taken: Linux drops
+    further SYNs and connect hangs (measured 21.12.2026). Returns the sockets
+    to close."""
+    hole = _socket.socket()
+    hole.bind((ip, port))
+    hole.listen(0)
+    filler = _socket.create_connection((ip, port), timeout=1)
+    probe = _socket.socket()
+    probe.settimeout(0.2)
+    try:
+        with _pytest.raises(TimeoutError):  # the precondition, not the finding
+            probe.connect((ip, port))
+    finally:
+        probe.close()
+    return [filler, hole]
+
+
+@_pytest.mark.skipif(_sys.platform != "linux", reason="silent listener measured on Linux only")
+@_pytest.mark.parametrize("next_answers", [True, False], ids=["next-answers", "all-silent"])
+async def test_a_checked_address_that_swallows_packets_leaves_time_for_the_next(next_answers, monkeypatch):
+    """Real sockets through the shared, pinned client: the first checked
+    address swallows packets. The next one is reached within the one timeout;
+    if it is silent too, the model reads a timeout, as before."""
+    listener, port, connections = await _listen_on_checked()
+    silent = ["127.0.0.3"] if next_answers else ["127.0.0.3", "127.0.0.4"]
+    sockets = [s for ip in silent for s in _silent_listener(ip, port)]
+    order = ["127.0.0.3", _CHECKED if next_answers else "127.0.0.4"]
+    monkeypatch.setattr(_http_mod, "_BLOCKED_IP_NETWORKS", ())
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _rebinding_resolver(order, []))
+    client = await _http_mod._get_http_client()
+    started = time.monotonic()
+    try:
+        with _pytest.raises(httpx.ConnectError if next_answers else httpx.ConnectTimeout) as caught:
+            await client.get(f"https://api.srgssr.ch:{port}/", timeout=1.0)
+        elapsed = time.monotonic() - started
+    finally:
+        listener.close()
+        await listener.wait_closed()
+        for s in sockets:
+            s.close()
+    if next_answers:
+        assert connections and connections[0].startswith(b"\x16\x03")  # a TLS ClientHello
+        assert elapsed < 0.9, elapsed  # half the timeout, plus the handshake
+    else:
+        assert connections == []
+        assert "Timeout überschritten" in _server._handle_error(caught.value)
 
 
 def test_pinning_refuses_a_client_it_cannot_pin():

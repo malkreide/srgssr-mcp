@@ -252,10 +252,16 @@ class _PinnedBackend(httpcore.AsyncNetworkBackend):
     port; the stock backend resolves the host itself, a second time after the
     SSRF guard. This one takes the addresses from :func:`_checked_addresses`
     and hands them, in order, to the stock backend until one connects, within
-    the one connect timeout httpcore gives — as anyio does for a name with
-    several addresses, if without its head start for IPv6. TLS is untouched:
-    httpcore verifies the certificate against the URL's host, not against the
-    address (``server_hostname``, read in httpcore 1.0.9).
+    the one connect timeout httpcore gives. Each attempt gets an equal share
+    of the time left (since 21.12.2026; before, the first had all of it, and
+    one that swallowed packets left none for the rest). anyio, when it
+    resolved the name itself, started the next attempt after 250 ms beside
+    the first (Happy Eyeballs); that reaches a second address sooner when
+    the first is silent, but races attempts that this loop keeps apart.
+
+    TLS is untouched: httpcore verifies the certificate against the URL's
+    host, not against the address (``server_hostname``, read in httpcore
+    1.0.9).
 
     Only the shared client's direct connections come here. A proxied request
     connects to the proxy through the proxy transport's own pool, and the
@@ -276,13 +282,17 @@ class _PinnedBackend(httpcore.AsyncNetworkBackend):
         addresses = await _checked_addresses(host)
         deadline = None if timeout is None else time.monotonic() + timeout
         failures: list[Exception] = []
-        for address in addresses:
+        for index, address in enumerate(addresses):
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 break
+            # An equal share of what is left for each address still to try:
+            # one that swallows packets cannot use up the others' time, and
+            # what a quick refusal leaves passes on. The last gets the rest.
+            share = None if remaining is None else remaining / (len(addresses) - index)
             try:
                 return await self._inner.connect_tcp(
-                    address, port, timeout=remaining, local_address=local_address, socket_options=socket_options
+                    address, port, timeout=share, local_address=local_address, socket_options=socket_options
                 )
             except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
                 failures.append(e)
@@ -292,11 +302,15 @@ class _PinnedBackend(httpcore.AsyncNetworkBackend):
             raise failures[0]
         # Several addresses, all failed: one group with the socket error of
         # each attempt, hung on as __context__ — httpcore's pool re-raises
-        # "from None", which clears __cause__ (see _exception_chain).
+        # "from None", which clears __cause__ (see _exception_chain). If none
+        # of them answered at all, it stays a timeout, as with one address
+        # that had the whole timeout; a refusal among them is an answer.
+        silent = all(isinstance(f, httpcore.ConnectTimeout) for f in failures)
+        error = httpcore.ConnectTimeout if silent else httpcore.ConnectError
         try:
             raise BaseExceptionGroup("all connection attempts failed", [_exception_chain(f)[-1] for f in failures])
         except BaseExceptionGroup:
-            raise httpcore.ConnectError(f"All connection attempts failed ({len(failures)} addresses)") from None
+            raise error(f"All connection attempts failed ({len(failures)} addresses)") from None
 
     async def connect_unix_socket(
         self,

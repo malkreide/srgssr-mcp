@@ -239,11 +239,23 @@ What remains:
   fails with «SEC-005: cannot pin connections to checked addresses …».
   `test_pinning_refuses_a_client_it_cannot_pin` and the table test go red
   first. `httpcore` is declared directly, below 2.
-- **One address at a time.** Several checked addresses are tried in order
-  within the one connect timeout, without the head start anyio gives IPv6.
-  A first address that swallows packets uses up the timeout. Today
-  `api.srgssr.ch` resolves to one IPv4 address (21.12.2026), so this
-  costs nothing yet.
+- **One address at a time.** Several checked addresses are tried in the
+  resolver's order, each with an equal share of the time left; what a
+  quick refusal leaves passes on, and the last gets the rest. A first
+  address that swallows packets costs its share, no more. Measured
+  21.12.2026 with a local listener whose queue was full (Linux then drops
+  every further connection attempt silently) and the server's own values
+  (a 25 s connect timeout on the first attempt, the budget): the second
+  address was reached after 12.54 s. Before the split the whole budget ran
+  out (25.03 s) and the second address was never tried. anyio, when it
+  resolved the name itself, started the next attempt 250 ms after the
+  first, beside it (Happy Eyeballs), and got there in 0.27 s (measured
+  with a 4 s timeout; the 250 ms do not depend on it); racing attempts
+  that way is not done here. If every address is silent, it stays a
+  timeout; a refusal among them makes it a failed connection (a silent
+  first and a refusing second address: 2.02 s at a 4 s timeout, where it
+  used to be a timeout after 4.02 s). Today `api.srgssr.ch` resolves to
+  one IPv4 address (21.12.2026), so none of this costs anything yet.
 
 For deployments where this is not enough — multi-tenant clouds,
 less-trusted DNS resolvers, or scopes beyond a single SRG-controlled

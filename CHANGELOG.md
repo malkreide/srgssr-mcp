@@ -530,10 +530,11 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     zurueck: Das Anlegen des Clients scheitert, jede Anfrage mit «SEC-005:
     cannot pin connections to checked addresses …». `httpcore` steht deshalb
     jetzt direkt in `pyproject.toml`, unter 2.
-  - Mehrere Adressen gehen nacheinander, ohne den Vorsprung, den anyio IPv6
-    gibt; eine erste Adresse, die Pakete schluckt, verbraucht den ganzen
-    Timeout. `api.srgssr.ch` hatte am 21.12.2026 eine einzige IPv4-Adresse. Und
-    zieht `api.srgssr.ch` um, folgt der Server bis zu fuenf Minuten spaeter.
+  - Mehrere Adressen gehen nacheinander, nicht gestaffelt nebeneinander wie bei
+    anyio; eine erste Adresse, die Pakete schluckte, verbrauchte den ganzen
+    Timeout (behoben im Eintrag darunter). `api.srgssr.ch` hatte am 21.12.2026
+    eine einzige IPv4-Adresse. Und zieht `api.srgssr.ch` um, folgt der Server
+    bis zu fuenf Minuten spaeter.
   - Hinter einem Proxy aendert sich nichts. Gemessen mit dem Agent-Proxy dieser
     Umgebung: vorher wie nachher keine lokale Aufloesung, `_PinnedBackend` nie
     gefragt, Antwort ueber den Proxy.
@@ -547,6 +548,37 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     (DE/EN) und der Abschnitt SEC-005 in `docs/network-egress.md`, dessen
     Cache-Abschnitt jetzt «The check cache is the pin» heisst. Unveraendert:
     der Befund unter `audits/`.
+
+- **SEC-005: Jede gepruefte Adresse bekommt ihren Anteil am Timeout.** Seit dem
+  Pinning (Eintrag darueber) gehen mehrere Adressen nacheinander, und die erste
+  bekam den ganzen Verbindungs-Timeout. Schluckte sie Pakete, kam keine weitere
+  mehr dran.
+  - Gemessen am 21.12.2026 mit einem lokalen Listener, dessen Warteschlange
+    voll war — Linux verwirft dann jeden weiteren Verbindungsaufbau stumm —,
+    dahinter ein Horcher auf der zweiten Adresse. Mit den Werten des Servers
+    (Budget 25 s, also 25 s Verbindungs-Timeout beim ersten Versuch) lief
+    vorher das ganze Budget ab: nach 25,03 s «Anfrage hat das Timeout
+    überschritten», die zweite Adresse nie versucht. Jetzt ist sie nach 12,54 s
+    erreicht. Vor dem Pinning, als anyio selbst aufloeste, waren es 0,27 s
+    (gemessen mit 4 s Timeout; anyios 250 ms haengen nicht davon ab).
+  - Jeder Versuch bekommt einen gleichen Teil der Restzeit. Was eine schnelle
+    Abweisung uebrig laesst, geht an die naechsten; die letzte Adresse bekommt
+    den ganzen Rest. Bei einer einzigen Adresse aendert sich nichts.
+  - Schweigen alle Adressen, bleibt es ein Timeout mit derselben Meldung wie
+    bisher (gemessen: 4,02 s bei 4 s Timeout). Ist eine Abweisung darunter, ist
+    es ein gescheiterter Verbindungsaufbau: Eine Abweisung ist eine Antwort.
+    Gemessen mit stummer erster und abweisender zweiter Adresse, 4 s Timeout:
+    vorher nach 4,02 s «Anfrage hat das Timeout überschritten», die zweite nie
+    gefragt; jetzt nach 2,02 s «… (Verbindungsaufbau fehlgeschlagen) …».
+    Wiederholt werden beide gleich.
+  - Nicht gemacht: Versuche gestaffelt nebeneinander starten wie anyio (Happy
+    Eyeballs, 250 ms). Das braeuchte gleichzeitige Versuche samt Aufraeumen der
+    Verlierer; die Aufteilung bleibt eine Schleife.
+  - Neu: Tests mit einem Fake-Backend, das seinen Anteil in echter Zeit
+    abschlaeft, und ein Test mit echten Sockets und dem Listener mit voller
+    Warteschlange — nur unter Linux, wo dieses Verhalten gemessen ist.
+    Nachgefuehrt: der Docstring von `_PinnedBackend` und der Punkt «One address
+    at a time» in `docs/network-egress.md`.
 
 ## [2.2.0] - 2026-12-11
 
