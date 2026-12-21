@@ -254,6 +254,13 @@ async def _get_http_client() -> httpx.AsyncClient:
         async with _get_lock("http"):
             if _http_client is None:
                 _http_client = httpx.AsyncClient(timeout=TIMEOUT)
+                # Once per client: its routing does not change while it lives.
+                # Behind a proxy the SSRF guard checks no address (see
+                # _validate_url_safe), and an operator should not have to
+                # infer that from missing log lines.
+                for host in sorted(ALLOWED_HOSTS):
+                    if _routes_through_proxy(f"https://{host}/"):
+                        logger.info("ssrf_ip_check_left_to_proxy", host=host)
     return _http_client
 
 
@@ -280,6 +287,7 @@ def _validate_url_safe(url: str) -> None:
     3. **IP blocklist** — every address the hostname resolves to is checked
        against :data:`_BLOCKED_IP_NETWORKS`; resolution to any private,
        loopback, link-local, multicast or reserved range aborts the request.
+       Only without a proxy; see below.
 
     SEC-005: the resolved IP is also written into :data:`_dns_pin_cache` so
     :class:`PinnedDNSTransport` reuses the same address at connect time. This
@@ -309,6 +317,21 @@ def _validate_url_safe(url: str) -> None:
       no network details were leaked.
 
     Neither is retried; see :func:`_request_with_retry` for why.
+
+    **Behind a proxy, the address is the proxy's.** The client sends the
+    request to the proxy, and the proxy resolves the name with its own
+    resolver; no lookup on this machine takes part in the connection.
+    Measured 20.12.2026 behind a real proxy: with the pin cache warm, a
+    request reached SRG SSR without a single local lookup; with it cold and a
+    resolver that does not know ``api.srgssr.ch``, this guard stopped the
+    request — "Der Server von SRG SSR ist von hier aus nicht erreichbar" —
+    before any proxy was asked. So the lookup checked an address no connection
+    used, and broke the server in networks that resolve external names only
+    through the proxy. Scheme and allowlist still hold;
+    the address check is what docs/network-egress.md puts into the proxy
+    (Smokescreen). Whether a URL goes through a proxy, the shared client says
+    (:func:`_routes_through_proxy`, so NO_PROXY counts); with no client yet,
+    the guard resolves, which is why its callers create the client first.
     """
     parsed = urlparse(url)
     if parsed.scheme != "https":
@@ -318,6 +341,8 @@ def _validate_url_safe(url: str) -> None:
         raise ValueError("SSRF blocked: URL has no hostname")
     if hostname not in ALLOWED_HOSTS:
         raise ValueError(f"SSRF blocked: host '{hostname}' is not in the egress allowlist ({sorted(ALLOWED_HOSTS)})")
+    if _routes_through_proxy(url):
+        return
     # SEC-005: hit the TTL'd cache first. A cached entry has already passed
     # the IP-allowlist check, so we re-trust it for the rest of the TTL
     # window — eliminating the per-request getaddrinfo call that the audit
@@ -577,6 +602,7 @@ async def _get_access_token(deadline: float | None = None) -> str:
         key, secret = _get_credentials()
         credentials = base64.b64encode(f"{key}:{secret}".encode()).decode()
 
+        await _get_http_client()  # the guard asks it whether a proxy resolves
         _validate_url_safe(TOKEN_URL)
         logger.info("oauth_token_refresh")
         # A token endpoint that is briefly unreachable used to fail every tool
@@ -746,6 +772,7 @@ async def _api_get(url: str, params: dict | None = None) -> dict:
     The deadline is opened here and handed to both the token refresh and the
     request, so the whole call — not each half — is what the budget bounds.
     """
+    await _get_http_client()  # the guard asks it whether a proxy resolves
     _validate_url_safe(url)
     deadline = time.monotonic() + RETRY_TOTAL_BUDGET
     token = await _get_access_token(deadline=deadline)
@@ -862,21 +889,34 @@ def _not_connected(link: BaseException) -> bool:
     return isinstance(link, OSError) and link.errno in _NOT_CONNECTED
 
 
-def _via_proxy(e: httpx.RequestError) -> bool:
-    """Whether the shared client sent this request through a proxy.
+def _routes_through_proxy(url: httpx.URL | str) -> bool:
+    """Whether the shared client sends a request to ``url`` through a proxy.
 
-    Asks the client — the same lookup that routed the request — rather than
+    Asks the client — the same lookup that routes the request — rather than
     reading HTTPS_PROXY and NO_PROXY again: httpx read them once, when the
     client was made, and its NO_PROXY rules are its own. The lookup is private
     httpx API (``_transport_for_url``, read in httpx 0.29.0). Should it go, or
-    should there be no client or no request, the answer is False: the message
-    from before, and the proxy tests in tests/test_unit.py go red.
+    should there be no client yet, the answer is False: the SSRF guard then
+    resolves as before, and the proxy tests in tests/test_unit.py go red.
     """
     client = _http_client
     try:
-        return client._transport_for_url(e.request.url) is not client._transport
-    except (AttributeError, RuntimeError):
+        return client._transport_for_url(httpx.URL(url)) is not client._transport
+    except AttributeError:
         return False
+
+
+def _via_proxy(e: httpx.RequestError) -> bool:
+    """Whether the shared client sent this request through a proxy.
+
+    False for an error that carries no request (httpx attaches one to every
+    error it raises; asking an error made elsewhere raises RuntimeError).
+    """
+    try:
+        url = e.request.url
+    except RuntimeError:
+        return False
+    return _routes_through_proxy(url)
 
 
 def _detail(link: BaseException) -> str:

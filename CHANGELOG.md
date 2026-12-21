@@ -364,6 +364,57 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
   - `scripts/classify_live_run.py` schreibt dafuer «keine Antwort in HTTP»
     bzw. «Antwort kein HTTP», mit «ueber das Schema sagt dieser Lauf nichts».
 
+- **Hinter einem Proxy prueft der SSRF-Schutz keine Adresse mehr.**
+  `_validate_url_safe` loeste `api.srgssr.ch` vor jeder Anfrage selbst auf
+  und pruefte die Adressen gegen die Sperrliste — auch wenn der Client die
+  Anfrage danach einem Proxy uebergab, der den Namen mit seinem eigenen
+  Resolver aufloest. Gemessen am 20.12.2026 hinter einem echten Proxy, mit
+  Antwort von SRG SSR: Mit warmem Pin-Cache kam eine Anfrage an, ohne dass
+  lokal ein einziges Mal aufgeloest wurde; mit kaltem Cache und einem lokalen
+  Resolver, der `api.srgssr.ch` nicht kennt — ueblich, wo nur der Proxy
+  externe Namen aufloest —, hielt der Schutz jede Anfrage an, bevor der Proxy
+  gefragt war: «Der Server von SRG SSR ist von hier aus nicht erreichbar
+  (Namensauflösung fehlgeschlagen)». Die Pruefung galt einer Adresse, die
+  keine Verbindung benutzte, und legte den Server in solchen Netzen still.
+  Nachher im selben Aufbau: Antwort von SRG SSR, keine lokale Aufloesung.
+  - Uebersprungen wird nur die Adresspruefung, und nur wenn der geteilte
+    Client die URL ueber einen Proxy schickt. Das beantwortet dieselbe
+    Zuordnung wie beim nicht erreichbaren Proxy (Eintrag unter «Behoben»),
+    samt `NO_PROXY`: Nimmt `NO_PROXY` den Host aus, geht die Anfrage direkt
+    und wird aufgeloest wie bisher. Schema und Allowlist gelten immer. Damit
+    die Frage eine Antwort hat, legen Token-Abruf und `_api_get` den Client
+    jetzt vor der Pruefung an; gibt es noch keinen, wird aufgeloest.
+  - Das Log haelt es einmal pro Client fest: `ssrf_ip_check_left_to_proxy`
+    mit dem Host. Ausbleibende Zeilen `ssrf_blocked_address` sollen nicht
+    die einzige Spur sein.
+  - **Der Preis.** Hinter einem Proxy, der selbst keine privaten Bereiche
+    sperrt, sperrt sie jetzt niemand mehr. Die lokale Pruefung band die
+    Aufloesung eines solchen Proxys nie; teilten sich beide Resolver einen
+    Upstream, war sie immerhin ein Indiz. Was bleibt, ist TLS, gemessen mit
+    einem Proxy, der `CONNECT api.srgssr.ch:443` an einen lokalen TLS-Host
+    weiterreicht: Mit selbstsigniertem Zertifikat und mit einem einer
+    vertrauten CA fuer einen anderen Namen sah dieser Host einen Handschlag
+    und kein einziges HTTP-Byte; das Modell bekam «(TLS-Aufbau
+    fehlgeschlagen)», ohne Wiederholung. Die Gegenprobe, ein Zertifikat fuer
+    `api.srgssr.ch` von einer vertrauten CA, brachte ihm die ganze Anfrage
+    samt Bearer-Token. Die Grenze reicht also genau so weit wie der
+    Trust-Store. Wem das nicht genuegt, dem empfiehlt
+    `docs/network-egress.md` weiterhin Smokescreen, der die Adresse dort
+    prueft, wo die Verbindung entsteht. Der Abschnitt SEC-005 dort ist
+    nachgefuehrt, ebenso README und SECURITY.
+  - Die Unit-Tests sehen keinen Proxy aus der Umgebung des Rechners mehr
+    (`_no_proxy_from_the_environment` in `tests/conftest.py`); die
+    Live-Tests behalten ihn. Ohne das fielen in einer Umgebung mit
+    Agent-Proxy fuenf Tests, die einen DNS-Ausfall oder eine private Adresse
+    vorgeben — in der CI, die keinen Proxy hat, keiner.
+  - Offen, bewusst nicht hier: Die Docstrings in `_http.py` nennen einen
+    `PinnedDNSTransport`, der die gepruefte Adresse beim Verbindungsaufbau
+    wiederverwende; SECURITY sagt vom TTL-Cache, er schliesse das
+    TOCTOU-Fenster. Den Transport gab es nie — Commit `da43df6` (SEC-005)
+    haelt fest, dass er als Prototyp mit respx nicht vertraeglich war und
+    nicht ausgeliefert wurde. `docs/network-egress.md` beschreibt die
+    Restluecke richtig.
+
 ## [2.2.0] - 2026-12-11
 
 Minor statt Patch, weil Clients bei Fehlern jetzt `isError: true` sehen

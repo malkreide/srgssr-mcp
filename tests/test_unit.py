@@ -2909,6 +2909,134 @@ async def test_a_connect_error_without_a_request_does_not_break_the_handler():
     assert "(Verbindungsaufbau fehlgeschlagen)" in msg, msg
 
 
+# Der SSRF-Schutz hinter einem Proxy. Gemessen am 20.12.2026 mit dem
+# Agent-Proxy dieser Umgebung, echtem TLS und SRG SSR (Zugangsdaten als
+# Attrappe): Kennt der lokale Resolver api.srgssr.ch nicht — wie in einem Netz,
+# das externe Namen nur ueber den Proxy aufloest —, brach der Schutz mit «Der
+# Server von SRG SSR ist von hier aus nicht erreichbar (Namensauflösung
+# fehlgeschlagen)» ab, bevor ein Proxy gefragt wurde. Mit vorgewaermtem Cache
+# kam dieselbe Anfrage durch (HTTP 401) und loeste lokal keinen einzigen Namen
+# auf: Hinter einem Proxy verwendet keine Verbindung dieses Servers die lokale
+# Aufloesung. Hier steht ein lokaler Proxy, der jeden CONNECT mit 403
+# beantwortet; vorgegeben ist nur, dass der lokale Resolver den Namen nicht
+# kennt.
+
+
+def _proxy_env(monkeypatch, proxy: str, no_proxy: str | None = None) -> None:
+    """The environment the server's client reads; conftest has emptied it."""
+    monkeypatch.setenv("HTTPS_PROXY", proxy)
+    if no_proxy:
+        monkeypatch.setenv("NO_PROXY", no_proxy)
+
+
+def _internal_only_dns(resolved: list):
+    """A resolver that knows no external name for api.srgssr.ch; records every lookup."""
+    real = _socket.getaddrinfo
+
+    def resolve(host, *args, **kwargs):
+        name = host.decode() if isinstance(host, bytes) else host
+        resolved.append(name)
+        if name == "api.srgssr.ch":
+            raise _socket.gaierror(_socket.EAI_NONAME, "Name or service not known")
+        return real(host, *args, **kwargs)
+
+    return resolve
+
+
+async def _proxy_refusing_every_connect(connects: list):
+    async def proxy(reader, writer):
+        head = await reader.readuntil(b"\r\n\r\n")
+        connects.append(head.split(b"\r\n", 1)[0].decode())
+        writer.write(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+        await writer.drain()
+        writer.close()
+
+    return await asyncio.start_server(proxy, "127.0.0.1", 0)
+
+
+async def test_behind_a_proxy_a_tool_call_is_not_stopped_by_local_dns(monkeypatch):
+    """The client is created as the server creates it, from HTTPS_PROXY, and
+    not before the tool runs — so the guard has to see it first."""
+    from srgssr_mcp.tools.polis import _clear_reference_cache
+
+    connects, resolved = [], []
+    server = await _proxy_refusing_every_connect(connects)
+    try:
+        _proxy_env(monkeypatch, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _internal_only_dns(resolved))
+        _clear_reference_cache()
+        result = await srgssr_polis_get_votations(PolisListInput(year_from=2020, year_to=2024))
+    finally:
+        server.close()
+    assert isinstance(result, ToolErrorResponse)
+    assert "(Proxy-Antwort 403)" in result.message, result.message
+    assert "Namensauflösung" not in result.message
+    assert connects == ["CONNECT api.srgssr.ch:443 HTTP/1.1"]
+    assert "api.srgssr.ch" not in resolved, "the guard resolved a name no connection uses"
+
+
+async def test_behind_a_proxy_the_token_request_is_not_stopped_by_local_dns(monkeypatch):
+    monkeypatch.setenv("SRGSSR_CONSUMER_KEY", "k")
+    monkeypatch.setenv("SRGSSR_CONSUMER_SECRET", "s")
+    _server.get_settings.cache_clear()
+    _server._token_cache["access_token"] = None
+    _server._token_cache["expires_at"] = 0.0
+    connects, resolved = [], []
+    server = await _proxy_refusing_every_connect(connects)
+    try:
+        _proxy_env(monkeypatch, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _internal_only_dns(resolved))
+        with _pytest.raises(httpx.ProxyError):
+            await _server._get_access_token()
+    finally:
+        server.close()
+        _server.get_settings.cache_clear()
+    assert connects == ["CONNECT api.srgssr.ch:443 HTTP/1.1"]
+    assert "api.srgssr.ch" not in resolved
+
+
+@_pytest.mark.parametrize("route", ["no_proxy-for-the-host", "no-proxy-at-all"])
+async def test_without_a_proxy_for_the_host_the_guard_resolves_as_before(route, monkeypatch):
+    resolved = []
+    if route == "no_proxy-for-the-host":
+        _proxy_env(monkeypatch, f"http://127.0.0.1:{_free_port()}", no_proxy="api.srgssr.ch")
+        await _http_mod._get_http_client()
+    else:
+        _http_mod._http_client = httpx.AsyncClient(trust_env=False)
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", _internal_only_dns(resolved))
+    with _pytest.raises(_http_mod.NameResolutionError):
+        _server._validate_url_safe("https://api.srgssr.ch/polis-api/v2/votes")
+    assert resolved == ["api.srgssr.ch"]
+
+
+@_pytest.mark.parametrize(
+    "url, refusal",
+    [("http://api.srgssr.ch/polis-api/v2/votes", "only HTTPS"), ("https://example.org/", "egress allowlist")],
+    ids=["scheme", "allowlist"],
+)
+async def test_behind_a_proxy_scheme_and_allowlist_still_hold(url, refusal, monkeypatch):
+    # ALL_PROXY too: with HTTPS_PROXY alone an http:// URL goes direct, and the
+    # scheme case would not test the proxy at all (the counter-check found it).
+    _proxy_env(monkeypatch, f"http://127.0.0.1:{_free_port()}")
+    monkeypatch.setenv("ALL_PROXY", f"http://127.0.0.1:{_free_port()}")
+    await _http_mod._get_http_client()
+    with _pytest.raises(ValueError, match=refusal):
+        _server._validate_url_safe(url)
+
+
+@_pytest.mark.parametrize("no_proxy, logged", [(None, 1), ("api.srgssr.ch", 0)], ids=["proxied", "no_proxy"])
+async def test_the_log_says_once_that_the_address_check_is_the_proxys(no_proxy, logged, monkeypatch, caplog):
+    _proxy_env(monkeypatch, f"http://127.0.0.1:{_free_port()}", no_proxy=no_proxy)
+    await _http_mod._get_http_client()
+    await _http_mod._get_http_client()
+    events = [
+        r.msg for r in caplog.records if isinstance(r.msg, dict) and r.msg.get("event") == "ssrf_ip_check_left_to_proxy"
+    ]
+    assert len(events) == logged, events
+    if logged:
+        assert events[0]["host"] == "api.srgssr.ch"
+
+
 # Die Gegenstelle legt mitten im Austausch auf. Gemessen am 20.12.2026, an der
 # Quelle vor der Antwort, mitten im Rumpf und am Proxy beim CONNECT (die ersten
 # beiden auch ueber TLS): Mit FIN kommt `RemoteProtocolError`, mit RST
