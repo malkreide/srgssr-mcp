@@ -180,6 +180,50 @@ differently. `test_the_address_check_and_the_connection_resolve_separately`
 in `tests/test_unit.py` holds the three rows; if it goes red, change
 this table with it.
 
+### Why the check cache stays
+
+Removing the cache was prepared on 21.12.2026 and dropped after measuring
+what it costs. It would have bought little. Whoever controls the answers
+for `api.srgssr.ch` answers the check with a public address and the
+connection with a private one — the third row above, which the cache does
+not touch. Classic DNS rebinding needs control of the domain, and that lies
+with SRG SSR. What removal would catch is an address that is private when
+the guard looks and was public on a check less than five minutes earlier.
+Even then the request reaches that host only if it presents a valid
+certificate for `api.srgssr.ch`; otherwise it gets a handshake attempt and
+no HTTP byte (measured for the proxy case below).
+
+The cost, measured 21.12.2026 in a cloud container whose resolver
+(`options timeout:2 attempts:3`, no local cache) throttles lookups that come
+in quick succession: back to back, roughly every 51st lookup timed out and
+was answered on the retry two seconds later; 50 ms apart, none of 540. A
+listing without a letter filter makes 27 requests, and httpx resolves once
+for each new connection:
+
+| `srgssr_video_get_shows` without a letter filter, 10 calls 1 s apart | Lookups (guard + httpx) | Time per call | Calls with a 2 s timeout |
+|---|---|---|---|
+| with the cache | 1 + 27 | 41–75 ms | 0 of 10 |
+| without | 27 + 27 | 2044–2145 ms | 10 of 10 |
+
+Each call ran on a fresh client, so httpx opened 27 connections, each to a
+local listener that closed it, one attempt per request. Back to back, the
+cache does not prevent the timeout either: five of ten calls with it ran
+into one, all ten without. The guard resolves on the event loop, so a
+timeout there holds every other tool call too — two of the ten without the
+cache, one with. Not measured: a warm connection pool, where httpx resolves
+less while the guard without the cache still resolves 27 times; and hosts
+with a caching stub resolver (macOS, Windows, systemd-resolved), where the
+burst likely costs nothing.
+
+`test_a_listing_without_a_letter_filter_checks_the_address_once` holds the
+one check; if it goes red because the cache went, weigh this again.
+
+What would close the window instead of moving it: connecting to the
+checked address. httpx 0.29.0 takes no network backend on its transport,
+so that means httpcore internals; it would also spare the lookups httpx
+makes. Until then the window is an accepted risk, recorded in
+[SECURITY.md](../SECURITY.md#sec-005--dns-rebinding-window-between-check-and-connect).
+
 What narrows the window, short of a proxy:
 
 - **HTTP keepalive on the shared httpx client** (`SDK-001`) — a pooled
