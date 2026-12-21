@@ -238,7 +238,11 @@ What remains:
   unpinned connections: creating the client raises, and every request
   fails with «SEC-005: cannot pin connections to checked addresses …».
   `test_pinning_refuses_a_client_it_cannot_pin` and the table test go red
-  first. `httpcore` is declared directly, below 2.
+  first. `httpcore` is declared directly, from 1.0.9 and below 2. An older
+  httpcore does not trip this check: measured 21.12.2026, 1.0.0 and 1.0.5
+  took the pin and then named and retried connection errors differently
+  (`test_the_httpcore_floor_is_one_the_suite_passed_on` holds the floor).
+  The suite also passed on httpx 0.27.0 and 0.28.1, not only on 0.29.0.
 - **One address at a time.** Several checked addresses are tried in the
   resolver's order, each with an equal share of the time left; what a
   quick refusal leaves passes on, and the last gets the rest. A first

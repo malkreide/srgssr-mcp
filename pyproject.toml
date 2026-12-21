@@ -41,8 +41,11 @@ dependencies = [
     # Imported directly since SEC-005 pinning (21.12.2026): _http.py gives the
     # shared client's connection pool its own network backend. That reaches
     # into httpcore internals read for 1.0.9; the `<2` cap makes a major bump
-    # a decision, as for mcp above.
-    "httpcore>=1.0.0,<2",
+    # a decision, as for mcp above. The floor is the lowest version the suite
+    # passes on with the h11 it requires (measured 21.12.2026; older ones take
+    # the pin but name errors differently, and want h11 < 0.15) — see
+    # test_the_httpcore_floor_is_one_the_suite_passed_on.
+    "httpcore>=1.0.9,<2",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
     "structlog>=24.1.0,<27",

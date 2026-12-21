@@ -220,6 +220,45 @@ def test_runtime_imports_are_all_declared(name: str):
     assert name.replace("_", "-") in declared or name in declared
 
 
+def _declared_floor(name: str) -> tuple[int, ...] | None:
+    """The ``>=`` bound of `name` in `[project].dependencies`, or None."""
+    import tomllib
+
+    data = tomllib.loads((_ROOT / "pyproject.toml").read_text())
+    for spec in data["project"]["dependencies"]:
+        if re.split(r"[\[<>=!~;\s]", spec, maxsplit=1)[0].lower() == name:
+            match = re.search(r">=\s*(\d+(?:\.\d+)*)", spec)
+            return tuple(int(part) for part in match.group(1).split(".")) if match else None
+    return None
+
+
+def test_the_httpcore_floor_is_one_the_suite_passed_on():
+    """Below 1.0.9, httpcore takes the pin but names errors differently.
+
+    The floor stood at 1.0.0, a version nobody had run. Measured 21.12.2026
+    with httpx 0.27.0 and `pytest -m "not live"`, older versions forced in
+    with ``--no-deps``: 1.0.8 passes; 1.0.5 fails four TLS tests (a
+    certificate that is not accepted is retried and misnamed again); 1.0.0
+    fails ten, three of them pinning tests (``anyio.EndOfStream`` where a
+    ``ConnectError`` belongs). The fail-closed check catches none of it:
+    ``_PinnedBackend`` was in place every time. A forced h11 0.14 costs one
+    more test, and that one fails on 1.0.9 as well.
+
+    1.0.8 is not the floor even so: it wants h11 < 0.15, and h11 below 0.16 is
+    affected by GHSA-vqfr-h8mv-ghfj; 1.0.9 wants h11 >= 0.16. Today pip picks
+    nothing older anyway, because `httpcore2` (via mcp) wants h11 >= 0.16 —
+    a guarantee of someone else's dependency chain, not of this file.
+
+    ``>=``, not ``==``: a bump that raises the floor stays green.
+    """
+    floor = _declared_floor("httpcore")
+    assert floor is not None, "httpcore is declared without a `>=` lower bound"
+    assert floor >= (1, 0, 9), (
+        f"httpcore floor {'.'.join(map(str, floor))} is below 1.0.9, the lowest "
+        "version the suite passes on with the h11 it requires (21.12.2026)."
+    )
+
+
 def test_claude_md_wiederholt_den_ruff_pin_nicht():
     """Umgekehrt zur ersten Fassung — und das ist der Punkt.
 
