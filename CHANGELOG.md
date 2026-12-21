@@ -441,11 +441,47 @@ Das Format basiert auf [Keep a Changelog](https://keepachangelog.com/de/1.0.0/).
     haelt die drei Zeilen der Tabelle fest. Bindet jemand die Verbindung an
     die gepruefte Adresse oder aendert den Cache, wird er rot, und die Doku
     muss mit.
-  - Offen, bewusst nicht hier: ob der Cache bleibt. Ohne ihn faengt der
-    Schutz ein Rebinding, das beim Pruefen schon gilt, und loest dafuer bei
-    jedem Aufruf auf. Den Wettlauf schliesst erst ein Transport, der zur
-    geprueften Adresse verbindet, oder ein Proxy wie Smokescreen. Im Audit
-    steht SEC-005 weiter auf «open».
+  - Ob der Cache bleibt, hier zuerst als offen notiert, entscheidet der
+    Eintrag darunter: Er bleibt. Den Wettlauf schliesst erst ein Transport,
+    der zur geprueften Adresse verbindet, oder ein Proxy wie Smokescreen.
+    Im Audit steht SEC-005 weiter auf «open».
+
+- **SEC-005: Der Pruef-Cache bleibt, das Fenster ist ein akzeptiertes
+  Restrisiko.** Die Entfernung war vorbereitet — der Schutz loeste bei jedem
+  Aufruf auf, die Tests dafuer waren gegen den alten Code rot und danach
+  gruen — und fiel nach einer Messung ihrer Kosten.
+  - Gemessen am 21.12.2026 in einem Cloud-Container, dessen Resolver
+    (`options timeout:2 attempts:3`, kein lokaler Cache) dichte Folgen
+    drosselt: ohne Pause lief etwa jede 51. Aufloesung in ein Timeout und
+    kam zwei Sekunden spaeter beim zweiten Versuch durch, mit 50 ms Abstand
+    keine von 540.
+  - `srgssr_video_get_shows` ohne Buchstabenfilter (27 Anfragen), zehn
+    Aufrufe im Abstand von 1 s, jeder auf frischem Client gegen einen
+    lokalen Horcher, ein Versuch pro Anfrage: mit Cache 1 + 27 Aufloesungen
+    (Schutz + httpx), 41–75 ms pro Aufruf, kein Timeout; ohne Cache 27 + 27,
+    2044–2145 ms, in jedem Aufruf ein Timeout. Ohne Abstand hatte auch mit
+    Cache jeder zweite Aufruf eins. Der Schutz loest auf der Event-Loop auf;
+    dort hielt ein Timeout jeden anderen Werkzeugaufruf an, ohne Cache in
+    zwei von zehn Aufrufen, mit Cache in einem.
+  - Der Gewinn waere klein gewesen: Wer die Antworten fuer `api.srgssr.ch`
+    steuert, antwortet dem Schutz oeffentlich und der Verbindung privat; das
+    kam mit und ohne Cache durch (Eintrag darueber). Klassisches Rebinding
+    setzt die Kontrolle ueber die Domain voraus. Und ein Host ohne
+    gueltiges Zertifikat fuer `api.srgssr.ch` bekommt einen TLS-Aufbau,
+    keine Anfrage.
+  - Nicht gemessen: ein warmer Verbindungs-Pool, in dem httpx seltener
+    aufloest, der Schutz ohne Cache aber weiter 27-mal; und Rechner mit
+    zwischenspeicherndem Resolver (macOS, Windows, systemd-resolved), wo die
+    Salve vermutlich nichts kostet.
+  - Neu: SEC-005 als akzeptiertes Restrisiko in SECURITY (DE/EN), mit dem,
+    was das Fenster schliesst — ein Egress-Proxy oder eine Verbindung zur
+    geprueften Adresse —, darauf verwiesen aus Kontrolle 3 im README
+    (DE/EN); die Begruendung mit Tabelle in `docs/network-egress.md`.
+    `test_a_listing_without_a_letter_filter_checks_the_address_once` haelt
+    die eine Pruefung fest; faellt der Cache, wird er rot, und die
+    Abwaegung gehoert neu gemacht.
+  - Unveraendert: der Befund unter `audits/`. Er ist eine Momentaufnahme
+    des Audits, `audit-report.md` gibt ihn woertlich wieder.
 
 ## [2.2.0] - 2026-12-11
 

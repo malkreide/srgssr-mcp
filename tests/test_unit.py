@@ -3664,6 +3664,28 @@ async def test_validate_url_safe_re_resolves_after_ttl(monkeypatch):
     _http._dns_pin_cache.clear()
 
 
+# SEC-005: warum der Pruef-Cache bleibt (21.12.2026, docs/network-egress.md,
+# «Why the check cache stays»). Ohne ihn prueft eine Liste ohne
+# Buchstabenfilter 27-mal statt einmal; zusammen mit den 27 Aufloesungen von
+# httpx lief das bei einem drosselnden Resolver in jedem Aufruf in ein
+# 2-s-Timeout. Wird der Test rot, weil der Cache faellt, gehoert die
+# Abwaegung dort neu gemacht.
+@respx.mock
+async def test_a_listing_without_a_letter_filter_checks_the_address_once(monkeypatch):
+    """One address check for 27 requests: the lookups the cache saves."""
+    lookups = []
+
+    def counting_dns(host, *_a, **_kw):
+        lookups.append(host)
+        return _fake_addrinfo("63.178.6.210")
+
+    monkeypatch.setattr(_http_mod.socket, "getaddrinfo", counting_dns)
+    route = respx.get(VIDEO_SHOWS).mock(return_value=httpx.Response(200, json={"showList": []}))
+    await srgssr_video_get_shows(VideoShowsInput(business_unit=BusinessUnit.SRF))
+    assert route.call_count == 27
+    assert lookups == ["api.srgssr.ch"]
+
+
 # SEC-005 nachgemessen (20.12.2026). Pruefung und Verbindungsaufbau loesen den
 # Namen getrennt auf; keine Verbindung benutzt die gepruefte Adresse. Ein
 # Transport, der das taete (``PinnedDNSTransport`` in frueheren Kommentaren),
